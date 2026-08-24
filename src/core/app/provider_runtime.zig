@@ -10,6 +10,9 @@ pub const Runtime = struct {
     alloc: Allocator,
     active_provider: model_provider.ProviderId = .gateway,
     model: std.ArrayList(u8) = .empty,
+    /// Owned name of the active `customProviders` entry; empty unless the
+    /// active class is `.custom` and a named entry was selected.
+    custom_name: std.ArrayList(u8) = .empty,
 
     pub fn init(alloc: Allocator) Self {
         return .{ .alloc = alloc };
@@ -17,6 +20,7 @@ pub const Runtime = struct {
 
     pub fn deinit(self: *Self) void {
         self.model.deinit(self.alloc);
+        self.custom_name.deinit(self.alloc);
         self.* = undefined;
     }
 
@@ -26,6 +30,13 @@ pub const Runtime = struct {
             .provider = self.active_provider,
             .model = self.model.items,
         };
+    }
+
+    /// The active custom entry name, or null for built-in providers.
+    pub fn customName(self: *const Self) ?[]const u8 {
+        if (self.active_provider != .custom) return null;
+        if (self.custom_name.items.len == 0) return null;
+        return self.custom_name.items;
     }
 
     pub fn replaceModel(self: *Self, value: []const u8) !void {
@@ -52,7 +63,22 @@ pub const Runtime = struct {
         self.model.deinit(self.alloc);
         self.model = .fromOwnedSlice(owned_model.*);
         owned_model.* = &.{};
+        self.custom_name.deinit(self.alloc);
+        self.custom_name = .empty;
         self.active_provider = target_provider;
+    }
+
+    /// Same publication boundary as `adoptOwned`, additionally transferring
+    /// the active custom entry name.
+    pub fn adoptOwnedCustom(
+        self: *Self,
+        target_provider: model_provider.ProviderId,
+        owned_model: *[]u8,
+        owned_name: *[]u8,
+    ) void {
+        self.adoptOwned(target_provider, owned_model);
+        self.custom_name = .fromOwnedSlice(owned_name.*);
+        owned_name.* = &.{};
     }
 };
 
@@ -84,6 +110,14 @@ pub fn provider(app: anytype) model_provider.ProviderId {
         return .gateway;
     }
     @compileError("app must own provider_selection");
+}
+
+pub fn customName(app: anytype) ?[]const u8 {
+    const App = @TypeOf(app.*);
+    if (comptime @hasField(App, "provider_selection")) {
+        return app.provider_selection.customName();
+    }
+    return null;
 }
 
 pub fn replaceModel(app: anytype, value: []const u8) !void {

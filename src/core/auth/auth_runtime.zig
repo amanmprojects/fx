@@ -1431,6 +1431,9 @@ pub const Runtime = struct {
                     probeCredentialSource,
                     loadRuntimeCredentialSource,
                 )),
+            // The custom env key resolves per entry at request time and never
+            // enters the selectable source inventory.
+            .custom => false,
         };
     }
 

@@ -11,11 +11,15 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 
 pub const DurableSessionPreferences = struct {
     provider: model_provider.ProviderId = .gateway,
+    /// Owned name of the active customProviders entry when `provider` is
+    /// `.custom`; empty otherwise.
+    custom_provider_name: []u8 = &.{},
     model: []u8,
     effort: types.ReasoningEffort,
     fast_mode: bool,
 
     pub fn deinit(self: *DurableSessionPreferences, alloc: Allocator) void {
+        if (self.custom_provider_name.len > 0) alloc.free(self.custom_provider_name);
         alloc.free(self.model);
         self.* = undefined;
     }
@@ -23,6 +27,10 @@ pub const DurableSessionPreferences = struct {
     pub fn dupe(self: DurableSessionPreferences, alloc: Allocator) !DurableSessionPreferences {
         return .{
             .provider = self.provider,
+            .custom_provider_name = if (self.custom_provider_name.len > 0)
+                try alloc.dupe(u8, self.custom_provider_name)
+            else
+                &.{},
             .model = try alloc.dupe(u8, self.model),
             .effort = self.effort,
             .fast_mode = self.fast_mode,
@@ -48,6 +56,9 @@ pub const RecoveryCheckpoint = struct {
     tool_state: RecoveryToolState = .none,
     route_model: []u8,
     route_provider: model_provider.ProviderId = .gateway,
+    /// Owned name of the customProviders entry behind `route_provider` when it
+    /// is `.custom`; empty otherwise.
+    route_custom_name: []u8 = &.{},
     requested_fast_mode: bool,
     fast_mode: bool,
     max_provider_attempts: usize,
@@ -59,6 +70,7 @@ pub const RecoveryCheckpoint = struct {
         alloc.free(self.assistant_source);
         session.freeExecutionMemory(alloc, self.execution);
         alloc.free(self.route_model);
+        if (self.route_custom_name.len > 0) alloc.free(self.route_custom_name);
         self.* = undefined;
     }
 
@@ -70,6 +82,11 @@ pub const RecoveryCheckpoint = struct {
         const execution = try types.dupeExecutionMemory(alloc, self.execution);
         errdefer session.freeExecutionMemory(alloc, execution);
         const route_model = try alloc.dupe(u8, self.route_model);
+        errdefer alloc.free(route_model);
+        const route_custom_name = if (self.route_custom_name.len > 0)
+            try alloc.dupe(u8, self.route_custom_name)
+        else
+            @constCast(@as([]const u8, &.{}));
         return .{
             .version = self.version,
             .turn_id = self.turn_id,
@@ -81,6 +98,7 @@ pub const RecoveryCheckpoint = struct {
             .tool_state = self.tool_state,
             .route_model = route_model,
             .route_provider = self.route_provider,
+            .route_custom_name = route_custom_name,
             .requested_fast_mode = self.requested_fast_mode,
             .fast_mode = self.fast_mode,
             .max_provider_attempts = self.max_provider_attempts,
@@ -589,6 +607,10 @@ fn writeState(writer: *std.Io.Writer, state: DurableSessionState) !void {
         if (state.preferences.fast_mode) "true" else "false",
     });
     try writeJsonString(writer, @tagName(state.preferences.provider));
+    if (state.preferences.provider == .custom and state.preferences.custom_provider_name.len > 0) {
+        try writer.writeAll(",\"custom_provider_name\":");
+        try writeJsonString(writer, state.preferences.custom_provider_name);
+    }
     try writer.writeAll("},\"history\":[");
     for (state.history, 0..) |turn, i| {
         if (i > 0) try writer.writeByte(',');
@@ -734,6 +756,10 @@ pub fn writeRecoveryCheckpoint(writer: *std.Io.Writer, checkpoint: RecoveryCheck
     try writeDurableBytes(writer, checkpoint.route_model);
     try writer.writeAll(",\"route_provider\":");
     try writeJsonString(writer, @tagName(checkpoint.route_provider));
+    if (checkpoint.route_provider == .custom and checkpoint.route_custom_name.len > 0) {
+        try writer.writeAll(",\"route_custom_name\":");
+        try writeJsonString(writer, checkpoint.route_custom_name);
+    }
     try writer.print(",\"requested_fast_mode\":{s},\"fast_mode\":{s},\"max_provider_attempts\":{d},\"consumed_provider_attempts\":{d},\"outstanding_reservation\":{s}}}", .{
         if (checkpoint.requested_fast_mode) "true" else "false",
         if (checkpoint.fast_mode) "true" else "false",
@@ -779,11 +805,20 @@ fn decodeStateImpl(alloc: Allocator, source: *std.Io.Reader, limits: DecodeLimit
     try expectKey(&json_reader, alloc, "fast_mode");
     const fast_mode = try readBool(&json_reader);
     var provider: model_provider.ProviderId = .gateway;
+    var custom_provider_name: []u8 = &.{};
+    errdefer if (custom_provider_name.len > 0) alloc.free(custom_provider_name);
     if (try json_reader.peekNextTokenType() != .object_end) {
         try expectKey(&json_reader, alloc, "provider");
         const provider_raw = try readStringOwned(&json_reader, alloc, 16);
         defer alloc.free(provider_raw);
         provider = model_provider.parse(provider_raw) orelse return error.InvalidDurableField;
+        if (try json_reader.peekNextTokenType() != .object_end) {
+            try expectKey(&json_reader, alloc, "custom_provider_name");
+            const name = try readStringOwned(&json_reader, alloc, 64);
+            if (name.len == 0) return error.InvalidDurableField;
+            if (provider != .custom) return error.InvalidDurableField;
+            custom_provider_name = name;
+        }
     }
     try expectToken(try json_reader.next(), .object_end);
 
@@ -894,6 +929,7 @@ fn decodeStateImpl(alloc: Allocator, source: *std.Io.Reader, limits: DecodeLimit
         .conversation_language = conversation_language,
         .preferences = .{
             .provider = provider,
+            .custom_provider_name = custom_provider_name,
             .model = model,
             .effort = effort,
             .fast_mode = fast_mode,
@@ -913,7 +949,26 @@ fn decodeStateImpl(alloc: Allocator, source: *std.Io.Reader, limits: DecodeLimit
 
 pub fn parseRecoveryCheckpoint(alloc: Allocator, value: std.json.Value) !RecoveryCheckpoint {
     const raw_object = try requireObject(value);
-    const object = if (raw_object.get("route_provider") != null)
+    const has_route_provider = raw_object.get("route_provider") != null;
+    const has_route_custom_name = raw_object.get("route_custom_name") != null;
+    const object = if (!has_route_provider)
+        try exactObject(value, &.{
+            "version",
+            "turn_id",
+            "user",
+            "assistant_source",
+            "execution",
+            "cause",
+            "action",
+            "tool_state",
+            "route_model",
+            "requested_fast_mode",
+            "fast_mode",
+            "max_provider_attempts",
+            "consumed_provider_attempts",
+            "outstanding_reservation",
+        })
+    else if (has_route_custom_name)
         try exactObject(value, &.{
             "version",
             "turn_id",
@@ -925,6 +980,7 @@ pub fn parseRecoveryCheckpoint(alloc: Allocator, value: std.json.Value) !Recover
             "tool_state",
             "route_model",
             "route_provider",
+            "route_custom_name",
             "requested_fast_mode",
             "fast_mode",
             "max_provider_attempts",
@@ -942,6 +998,7 @@ pub fn parseRecoveryCheckpoint(alloc: Allocator, value: std.json.Value) !Recover
             "action",
             "tool_state",
             "route_model",
+            "route_provider",
             "requested_fast_mode",
             "fast_mode",
             "max_provider_attempts",
@@ -979,6 +1036,11 @@ pub fn parseRecoveryCheckpoint(alloc: Allocator, value: std.json.Value) !Recover
             if (provider_value != .string) return error.InvalidDurableField;
             break :blk model_provider.parse(provider_value.string) orelse return error.InvalidDurableField;
         } else .gateway,
+        .route_custom_name = blk: {
+            const name_value = object.get("route_custom_name") orelse break :blk @constCast(@as([]const u8, &.{}));
+            if (name_value != .string or name_value.string.len == 0) return error.InvalidDurableField;
+            break :blk try alloc.dupe(u8, name_value.string);
+        },
         .requested_fast_mode = try requireBool(object, "requested_fast_mode"),
         .fast_mode = try requireBool(object, "fast_mode"),
         .max_provider_attempts = max_provider_attempts,

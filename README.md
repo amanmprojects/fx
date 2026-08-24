@@ -53,6 +53,26 @@ The OpenAI Codex route uses ChatGPT subscription access directly and never sends
 
 The Grok route uses subscription access directly at xAI and never sends its OAuth token to Vercel AI Gateway or OpenAI. Its session is stored privately at `~/.fx/grok-auth.json`, refreshed when needed, and used only with the authenticated xAI catalog and Responses API.
 
+### Custom OpenAI-compatible providers
+
+fx can talk to any endpoint that serves the OpenAI chat-completions wire format. Define the endpoint in `~/.fx/settings.json` and select it by name:
+
+```json
+{
+  "customProviders": {
+    "quick-gateway": {
+      "baseUrl": "http://127.0.0.1:4000/v1",
+      "apiKeyEnv": "OPENCODE_API_KEY",
+      "wire": "openai-chat-completions"
+    }
+  },
+  "provider": "quick-gateway",
+  "custom_model": "ox-alpha-free"
+}
+```
+
+`baseUrl` must be https, or plain http on loopback only. The bearer key is read from the environment variable named by `apiKeyEnv`; it is never stored in settings. `provider` accepts either a built-in class (`gateway`, `codex`, `grok`) or the name of a configured entry. Set `custom_model` to any model id the endpoint serves; `/model` also lists models discovered from the endpoint's `/models`. Streaming responses, tool calls, and usage accounting follow the standard chat-completions chunk shape.
+
 To use an AI Gateway API key instead:
 
 ```bash

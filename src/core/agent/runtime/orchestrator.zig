@@ -1255,10 +1255,16 @@ fn restoredConsumedAttempts(
 fn recoverySelectionChanged(
     checkpoint: session_codec.RecoveryCheckpoint,
     selected_provider: model_provider.ProviderId,
+    selected_custom_name: []const u8,
     selected_model: []const u8,
     selected_fast_mode: bool,
 ) bool {
-    return checkpoint.route_provider != selected_provider or !std.mem.eql(
+    return !model_provider.sameRoute(
+        checkpoint.route_provider,
+        checkpoint.route_custom_name,
+        selected_provider,
+        selected_custom_name,
+    ) or !std.mem.eql(
         u8,
         checkpoint.route_model,
         selected_model,
@@ -1368,6 +1374,7 @@ fn persistRecoveryCheckpoint(
         .tool_state = checkpointToolState(tool_evidence),
         .route_model = @constCast(route_model),
         .route_provider = job.provider,
+        .route_custom_name = @constCast(job.custom_provider_name),
         .requested_fast_mode = requested_fast_mode,
         .fast_mode = fast_mode,
         .max_provider_attempts = attempt_limit,
@@ -2763,7 +2770,7 @@ fn processQueuedPromptLoop(
         0;
     const selected_fast_mode = config.fast_mode;
     const selection_changed = if (job.recovery_checkpoint) |checkpoint|
-        recoverySelectionChanged(checkpoint, job.provider, job.model, selected_fast_mode)
+        recoverySelectionChanged(checkpoint, job.provider, job.custom_provider_name, job.model, selected_fast_mode)
     else
         false;
     const restored_budget_exhausted = if (job.recovery_checkpoint) |checkpoint|

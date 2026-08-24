@@ -40,12 +40,14 @@ pub const ProviderRoutes = struct {
     gateway: ProviderRoute,
     codex: ProviderRoute,
     grok: ProviderRoute,
+    custom: ProviderRoute,
 
     pub fn select(self: ProviderRoutes, provider: model_provider.ProviderId) ProviderRoute {
         return switch (provider) {
             .gateway => self.gateway,
             .codex => self.codex,
             .grok => self.grok,
+            .custom => self.custom,
         };
     }
 };
@@ -60,6 +62,7 @@ test "provider routes select independent streams and reviewers" {
     codex_stream.context = &codex_tag;
     var grok_stream = stream_provider.unavailable_provider;
     grok_stream.context = &grok_tag;
+    const custom_stream = stream_provider.unavailable_provider;
     const Reviewer = struct {
         fn review(
             _: ?*anyopaque,
@@ -77,6 +80,7 @@ test "provider routes select independent streams and reviewers" {
         .gateway = .{ .agent_stream_provider = gateway_stream, .permission_reviewer_provider = gateway_reviewer },
         .codex = .{ .agent_stream_provider = codex_stream, .permission_reviewer_provider = codex_reviewer },
         .grok = .{ .agent_stream_provider = grok_stream, .permission_reviewer_provider = grok_reviewer },
+        .custom = .{ .agent_stream_provider = custom_stream, .permission_reviewer_provider = null },
     };
 
     try std.testing.expect(routes.select(.gateway).agent_stream_provider.context.? == @as(*anyopaque, @ptrCast(&gateway_tag)));

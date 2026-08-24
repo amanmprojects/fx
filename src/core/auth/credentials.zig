@@ -44,6 +44,7 @@ pub const CatalogAuthenticatedSource = enum {
     stored_key,
     chatgpt_subscription,
     grok_subscription,
+    custom_api_key,
 
     fn credentialSource(self: CatalogAuthenticatedSource) Source {
         return switch (self) {
@@ -53,6 +54,7 @@ pub const CatalogAuthenticatedSource = enum {
             .stored_key => .stored_key,
             .chatgpt_subscription => .chatgpt_subscription,
             .grok_subscription => .grok_subscription,
+            .custom_api_key => .custom_api_key,
         };
     }
 };
@@ -168,6 +170,7 @@ pub fn catalogAccessForCredentialAndAccount(
         .stored_key => .stored_key,
         .chatgpt_subscription => .chatgpt_subscription,
         .grok_subscription => .grok_subscription,
+        .custom_api_key => .custom_api_key,
         .fx_login => blk: {
             const team = team_context orelse
                 return .{ .public_only = .fx_login_team_required };
@@ -291,7 +294,10 @@ pub fn resolveForProvider(
             };
             return .{ .credential = credential };
         },
-        .gateway => {},
+        // Custom endpoints resolve their env-var key through
+        // custom_providers.credential at the call sites that know the active
+        // entry; the generic walk here must not hand back a foreign key.
+        .gateway, .custom => {},
     }
     return resolvePreferring(
         alloc,
@@ -405,6 +411,9 @@ pub fn loadSource(
         .stored_key => loadStoredKeyCredential(alloc, secret_store),
         .chatgpt_subscription => loadChatGptCredential(alloc, transport, .if_needed),
         .grok_subscription => loadGrokCredential(alloc, transport, .if_needed),
+        // The env var NAME is per custom entry, so this source-blind loader
+        // cannot probe it; entry-aware callers resolve the key directly.
+        .custom_api_key => null,
     };
 }
 
@@ -443,6 +452,9 @@ pub fn sourceExists(
             secret.zeroAndFree(alloc, value);
             break :blk true;
         },
+        // Source-blind probe cannot know the per-entry env var name; custom
+        // connectivity is reported by entry-aware callers instead.
+        .custom_api_key => false,
     };
 }
 
@@ -656,6 +668,7 @@ pub fn sourceLabel(source: Source) []const u8 {
         .stored_key => "stored API key (" ++ stored_key_backend_label ++ ")",
         .chatgpt_subscription => "Codex subscription",
         .grok_subscription => "Grok subscription",
+        .custom_api_key => "custom provider API key",
     };
 }
 

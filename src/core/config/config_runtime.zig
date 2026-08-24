@@ -7,6 +7,7 @@ const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const types = @import("../shared/types.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const settings_store = @import("settings_store.zig");
+const custom_providers = @import("custom_providers.zig");
 const model_provider = @import("model_provider.zig");
 const update_target = @import("../upgrade/update_target.zig");
 pub const context_limits = @import("context_limits.zig");
@@ -37,8 +38,13 @@ pub const Paths = struct {
 pub const Settings = struct {
     model: ?[]u8 = null,
     provider: ?model_provider.ProviderId = null,
+    /// Active custom entry name when `provider` is `.custom` and the settings
+    /// value named a configured entry rather than the bare class.
+    custom_provider_name: ?[]u8 = null,
     codex_model: ?[]u8 = null,
     grok_model: ?[]u8 = null,
+    custom_model: ?[]u8 = null,
+    custom_providers: custom_providers.Entries = .empty,
     permission_mode: ?types.PermissionMode = null,
     credential_source: ?types.CredentialSource = null,
     yolo_acknowledged: ?bool = null,
@@ -65,8 +71,11 @@ pub const Settings = struct {
 
     pub fn deinit(self: *Settings, alloc: Allocator) void {
         if (self.model) |value| alloc.free(value);
+        if (self.custom_provider_name) |value| alloc.free(value);
         if (self.codex_model) |value| alloc.free(value);
         if (self.grok_model) |value| alloc.free(value);
+        if (self.custom_model) |value| alloc.free(value);
+        custom_providers.deinitEntries(alloc, &self.custom_providers);
         self.permission_rules.deinit(alloc);
         self.* = .{};
     }
@@ -103,6 +112,7 @@ pub const ConfigSources = struct {
     provider: ConfigSource = .compiled_default,
     codex_model: ConfigSource = .compiled_default,
     grok_model: ConfigSource = .compiled_default,
+    custom_model: ConfigSource = .compiled_default,
     permission_mode: ConfigSource = .compiled_default,
     effort: ConfigSource = .compiled_default,
     fast_mode: ConfigSource = .compiled_default,
@@ -534,8 +544,10 @@ fn isProfileOnlySettingKey(key: []const u8) bool {
     inline for (&.{
         "model",
         "provider",
+        "customProviders",
         "codex_model",
         "grok_model",
+        "custom_model",
         "effort",
         "fast_mode",
         "slash_menu_categories",
@@ -581,6 +593,7 @@ fn updateConfigSources(sources: *ConfigSources, settings: Settings, source: Conf
     if (settings.provider != null) sources.provider = source;
     if (settings.codex_model != null) sources.codex_model = source;
     if (settings.grok_model != null) sources.grok_model = source;
+    if (settings.custom_model != null) sources.custom_model = source;
     if (settings.permission_mode != null) sources.permission_mode = source;
     if (settings.effort != null) sources.effort = source;
     if (settings.fast_mode != null) sources.fast_mode = source;
@@ -1256,6 +1269,17 @@ fn parseProfileOnlyFields(
     parse_workspace_statusline: bool,
 ) !void {
     if (root.object.contains("skill_match_fuzzy")) return error.RetiredSkillMatchFuzzy;
+
+    // Parsed before `provider` so a provider value naming a configured entry
+    // resolves within the same layer object.
+    if (root.object.get("customProviders")) |providers_value| {
+        var entries = try custom_providers.parseEntries(alloc, providers_value);
+        errdefer custom_providers.deinitEntries(alloc, &entries);
+        custom_providers.deinitEntries(alloc, &settings.custom_providers);
+        settings.custom_providers = entries;
+        entries = .empty;
+    }
+
     if (root.object.get("model")) |model_value| {
         const value = model_value;
         if (value != .string) return error.InvalidModelType;
@@ -1265,8 +1289,27 @@ fn parseProfileOnlyFields(
 
     if (root.object.get("provider")) |provider_value| {
         if (provider_value != .string) return error.InvalidProviderType;
-        settings.provider = model_provider.parse(provider_value.string) orelse
-            return error.InvalidProviderValue;
+        if (model_provider.parse(provider_value.string)) |class| {
+            settings.provider = class;
+            if (class == .custom) {
+                // The bare class names no entry; selection fails later with a
+                // clear message until a configured entry is chosen.
+                if (settings.custom_provider_name) |name| alloc.free(name);
+                settings.custom_provider_name = null;
+            }
+        } else {
+            const entry = custom_providers.find(settings.custom_providers.items, provider_value.string) orelse
+                return error.InvalidProviderValue;
+            settings.provider = .custom;
+            if (settings.custom_provider_name) |name| alloc.free(name);
+            settings.custom_provider_name = try alloc.dupe(u8, entry.name);
+        }
+    }
+
+    if (root.object.get("custom_model")) |model_value| {
+        if (model_value != .string) return error.InvalidCustomModelType;
+        settings_store.validateModel(model_value.string) catch return error.InvalidCustomModelValue;
+        settings.custom_model = try alloc.dupe(u8, model_value.string);
     }
 
     if (root.object.get("codex_model")) |model_value| {
@@ -1436,6 +1479,11 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) void 
         incoming.model = null;
     }
     if (incoming.provider) |value| target.provider = value;
+    if (incoming.custom_provider_name) |value| {
+        if (target.custom_provider_name) |current| alloc.free(current);
+        target.custom_provider_name = value;
+        incoming.custom_provider_name = null;
+    }
     if (incoming.codex_model) |value| {
         if (target.codex_model) |current| alloc.free(current);
         target.codex_model = value;
@@ -1445,6 +1493,16 @@ fn mergeSettings(target: *Settings, incoming: *Settings, alloc: Allocator) void 
         if (target.grok_model) |current| alloc.free(current);
         target.grok_model = value;
         incoming.grok_model = null;
+    }
+    if (incoming.custom_model) |value| {
+        if (target.custom_model) |current| alloc.free(current);
+        target.custom_model = value;
+        incoming.custom_model = null;
+    }
+    if (incoming.custom_providers.items.len > 0) {
+        custom_providers.deinitEntries(alloc, &target.custom_providers);
+        target.custom_providers = incoming.custom_providers;
+        incoming.custom_providers = .empty;
     }
     if (incoming.permission_mode) |value| target.permission_mode = value;
     if (incoming.credential_source) |value| target.credential_source = value;
@@ -3550,4 +3608,20 @@ test "malformed or duplicate additional directories do not discard sibling setti
         }
         try std.testing.expect(found_diagnostic);
     }
+}
+
+test "custom providers parse entries resolve provider names and share the model key" {
+    var settings = try parseSettingsJson(
+        std.testing.allocator,
+        "{\"customProviders\":{\"zen\":{\"baseUrl\":\"https://opencode.ai/zen/go/v1\",\"apiKeyEnv\":\"OPENCODE_ZEN_API_KEY\",\"wire\":\"openai-chat-completions\"}},\"provider\":\"zen\",\"custom_model\":\"ox-alpha-free\"}",
+    );
+    defer settings.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(model_provider.ProviderId.custom, settings.provider.?);
+    try std.testing.expectEqualStrings("zen", settings.custom_provider_name.?);
+    try std.testing.expectEqualStrings("ox-alpha-free", settings.custom_model.?);
+    try std.testing.expectEqual(@as(usize, 1), settings.custom_providers.items.len);
+    const entry = custom_providers.find(settings.custom_providers.items, "zen") orelse
+        return error.TestExpectedEntry;
+    try std.testing.expectEqualStrings("https://opencode.ai/zen/go/v1", entry.base_url);
 }

@@ -94,6 +94,9 @@ pub const CredentialSource = enum {
     stored_key,
     chatgpt_subscription,
     grok_subscription,
+    /// Runtime-only marker for a resolved custom-provider env key. Never
+    /// persisted: settings/session readers reject unknown names on old binaries.
+    custom_api_key,
 };
 
 pub fn parseCredentialSource(text: []const u8) ?CredentialSource {

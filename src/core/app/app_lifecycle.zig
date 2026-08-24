@@ -8,6 +8,8 @@ const host = @import("../hosts/host.zig");
 const oauth_transport = @import("../auth/oauth_transport.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
+const custom_providers = @import("../config/custom_providers.zig");
+const openai_compatible_models = @import("../../gateway/openai_compatible_models.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const record_tape = @import("../workspace/record_tape.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
@@ -120,6 +122,8 @@ pub const StartupState = struct {
     credential_onboarding_skipped: bool = false,
     stored_key_status: credentials.StoredKeyReadStatus = .not_attempted,
     provider: model_provider.ProviderId = .gateway,
+    /// Owned name of the active customProviders entry when `provider` is `.custom`.
+    custom_provider_name: []u8 = &.{},
     selected_model: []u8 = &.{},
     configured_model: []u8 = &.{},
     model_source: config_runtime.ModelSource = .compiled_default,
@@ -200,6 +204,12 @@ pub const StartupState = struct {
     pub fn takeSelectedModel(self: *StartupState) []u8 {
         const value = self.selected_model;
         self.selected_model = &.{};
+        return value;
+    }
+
+    pub fn takeCustomProviderName(self: *StartupState) []u8 {
+        const value = self.custom_provider_name;
+        self.custom_provider_name = &.{};
         return value;
     }
 
@@ -395,6 +405,18 @@ fn loadStartupStateFromOwnedWorkspace(
 
     const configured_selection = try configuredProviderSelection(default_model, settings);
     state.provider = configured_selection.provider;
+    if (configured_selection.provider == .custom) {
+        if (settings.custom_provider_name) |name| {
+            state.custom_provider_name = try alloc.dupe(u8, name);
+            // Install the endpoint-aware catalog context for this entry so
+            // /model discovery and capability lookups hit the right host.
+            if (custom_providers.find(settings.custom_providers.items, name)) |entry| {
+                openai_compatible_models.installCatalogContext(entry.base_url, entry.api_key_env);
+            }
+        }
+    } else {
+        openai_compatible_models.clearCatalogContext();
+    }
     state.configured_model = try alloc.dupe(u8, configured_selection.model);
     state.model_source = detailed.model_source orelse .compiled_default;
     state.selected_model = try loadInitialModel(alloc, configured_selection.model, null);
@@ -1113,6 +1135,7 @@ fn configuredProviderSelection(
         .gateway => settings.model orelse default_model,
         .codex => settings.codex_model orelse return error.CodexModelNotSelected,
         .grok => settings.grok_model orelse return error.GrokModelNotSelected,
+        .custom => settings.custom_model orelse return error.CustomModelNotSelected,
     };
     return .{ .provider = provider, .model = model };
 }

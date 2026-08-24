@@ -183,6 +183,9 @@ pub const Config = struct {
     grok_agent_stream: ?agent_stream_provider.Provider = null,
     grok_cli_model_catalog: ?gateway_provider.CliModelCatalogProvider = null,
     grok_model_catalog: ?model_catalog.Provider = null,
+    custom_agent_stream: ?agent_stream_provider.Provider = null,
+    custom_cli_model_catalog: ?gateway_provider.CliModelCatalogProvider = null,
+    custom_model_catalog: ?model_catalog.Provider = null,
     background_process_provider: background_process_provider.Provider =
         background_process_provider.unavailable_provider,
     url_opener: host.UrlOpener,
@@ -694,6 +697,7 @@ fn activateProviderSelection(
             .gateway => "Gateway is already selected.\n",
             .codex => "Codex is already selected.\n",
             .grok => "Grok is already selected.\n",
+            .custom => "Custom provider is already selected.\n",
         });
         return true;
     }
@@ -741,6 +745,7 @@ fn activateProviderSelection(
                 .codex => "Codex credential is unavailable",
                 .grok => "Grok credential is unavailable",
                 .gateway => "configure a Gateway credential first",
+                .custom => "Custom provider API key is unavailable",
             },
         );
         return false;
@@ -755,6 +760,10 @@ fn activateProviderSelection(
             return false;
         },
         .gateway => cfg.gateway_provider.model_catalog,
+        .custom => cfg.custom_model_catalog orelse {
+            try writeProviderActivationError(alloc, deps, caller, "Custom model catalog is unavailable");
+            return false;
+        },
     };
     const fetch_result = model_catalog.fetchWithPublicFallback(catalog_provider, alloc, .{
         .access = credentials.catalogAccessAt(credential.*, io_mod.milliTimestamp()),
@@ -780,6 +789,7 @@ fn activateProviderSelection(
         .gateway => settings.model,
         .codex => settings.codex_model,
         .grok => settings.grok_model,
+        .custom => settings.custom_model,
     };
     const selected_model = selectCatalogModel(loaded.catalog.items, saved_model) orelse {
         try writeProviderActivationError(alloc, deps, caller, "target model catalog is empty");
@@ -789,6 +799,9 @@ fn activateProviderSelection(
         .gateway => .{ .provider = target, .model = selected_model },
         .codex => .{ .provider = target, .codex_model = selected_model },
         .grok => .{ .provider = target, .grok_model = selected_model },
+        // The entry name rides the provider patch in a later step; custom
+        // model keys are shared across configured entries.
+        .custom => .{ .provider = target, .model = selected_model },
     });
     defer attempt.deinit(alloc);
     switch (attempt) {
@@ -802,13 +815,15 @@ fn activateProviderSelection(
     if (performed_login) |provider| switch (provider) {
         .codex => try writeStdout(deps, "Signed in with Codex.\n"),
         .grok => try writeStdout(deps, "Signed in with Grok.\n"),
-        .gateway => unreachable,
+        // Login flows only complete for OAuth-backed providers.
+        .gateway, .custom => unreachable,
     };
     if (caller == .provider_command) {
         try writeStdout(deps, switch (target) {
             .gateway => "Provider set to Gateway.\n",
             .codex => "Provider set to Codex.\n",
             .grok => "Provider set to Grok.\n",
+            .custom => "Provider set to the custom provider.\n",
         });
     }
     return true;
@@ -905,6 +920,8 @@ fn runNonInteractiveWithDeps(
                 .codex_model_catalog = cfg.codex_model_catalog,
                 .grok_agent_stream = cfg.grok_agent_stream,
                 .grok_model_catalog = cfg.grok_model_catalog,
+                .custom_agent_stream = cfg.custom_agent_stream,
+                .custom_model_catalog = cfg.custom_model_catalog,
                 .background_process_provider = cfg.background_process_provider,
                 .secret_store = cfg.secret_store,
                 .prompt_policy = cfg.prompt_policy,
@@ -1175,6 +1192,12 @@ fn runNonInteractiveWithDeps(
                 },
                 .grok => cfg.grok_cli_model_catalog orelse {
                     try writeStderr(deps, "fx models: Grok model catalog is unavailable\n");
+                    return .handled_failure;
+                },
+                // Endpoint-aware discovery arrives with custom routing; manual
+                // ids remain usable via FX_MODEL or /model.
+                .custom => cfg.custom_cli_model_catalog orelse {
+                    try writeStderr(deps, "fx models: Custom model catalog is unavailable\n");
                     return .handled_failure;
                 },
                 .gateway => cfg.gateway_provider.cli_model_catalog,
@@ -2993,6 +3016,8 @@ fn workflowConfig(cfg: Config) @import("cli_ask.zig").Config {
         .codex_model_catalog = cfg.codex_model_catalog,
         .grok_agent_stream = cfg.grok_agent_stream,
         .grok_model_catalog = cfg.grok_model_catalog,
+        .custom_agent_stream = cfg.custom_agent_stream,
+        .custom_model_catalog = cfg.custom_model_catalog,
         .background_process_provider = cfg.background_process_provider,
         .secret_store = cfg.secret_store,
         .prompt_policy = cfg.prompt_policy,

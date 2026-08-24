@@ -1030,6 +1030,12 @@ pub fn Runtime(comptime App: type) type {
                         .agent_stream_provider = tool_context.agent_stream_provider,
                         .permission_reviewer_provider = tool_context.permission_reviewer_provider,
                     },
+                    // Fallback route table has no custom entry wiring; the
+                    // unavailable transport fails loudly if one is selected.
+                    .custom = .{
+                        .agent_stream_provider = agent_stream_provider.unavailable_provider,
+                        .permission_reviewer_provider = null,
+                    },
                 };
             return subagent_agent_adapter.run(.{
                 .host = app_session_runtime.Runtime(App).subagentHost(app) orelse

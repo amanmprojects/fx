@@ -6,6 +6,7 @@ const types = @import("../shared/types.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const context_limits = @import("context_limits.zig");
 const model_provider = @import("model_provider.zig");
+const custom_providers = @import("custom_providers.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const update_target = @import("../upgrade/update_target.zig");
@@ -87,8 +88,12 @@ pub const WorkspaceDirectoryMutation = struct {
 pub const UserSettingsPatch = struct {
     model: ?[]const u8 = null,
     provider: ?model_provider.ProviderId = null,
+    /// Entry name written into the `provider` key when `provider` is `.custom`;
+    /// null writes the bare class tag instead.
+    custom_provider_name: ?[]const u8 = null,
     codex_model: ?[]const u8 = null,
     grok_model: ?[]const u8 = null,
+    custom_model: ?[]const u8 = null,
     permission_mode: ?types.PermissionMode = null,
     credential_source: ?types.CredentialSource = null,
     /// Removes the key entirely so resolution returns to plain precedence.
@@ -111,6 +116,7 @@ pub const UserSettingsPatch = struct {
             self.provider == null and
             self.codex_model == null and
             self.grok_model == null and
+            self.custom_model == null and
             self.permission_mode == null and
             self.credential_source == null and
             !self.clear_credential_source and
@@ -928,9 +934,13 @@ fn applyUserPatchToRoot(
 ) !PatchApplication {
     var application = PatchApplication{};
     if (patch.model) |value| application.changed = try putString(arena, &root.object, "model", value) or application.changed;
-    if (patch.provider) |value| application.changed = try putString(arena, &root.object, "provider", @tagName(value)) or application.changed;
+    if (patch.provider) |value| {
+        const written = if (value == .custom) patch.custom_provider_name orelse @tagName(value) else @tagName(value);
+        application.changed = try putString(arena, &root.object, "provider", written) or application.changed;
+    }
     if (patch.codex_model) |value| application.changed = try putString(arena, &root.object, "codex_model", value) or application.changed;
     if (patch.grok_model) |value| application.changed = try putString(arena, &root.object, "grok_model", value) or application.changed;
+    if (patch.custom_model) |value| application.changed = try putString(arena, &root.object, "custom_model", value) or application.changed;
     if (patch.permission_mode) |value| application.changed = try putString(arena, &root.object, "permission_mode", @tagName(value)) or application.changed;
     if (patch.credential_source) |value| application.changed = try putString(arena, &root.object, "credential_source", @tagName(value)) or application.changed;
     if (patch.clear_credential_source and root.object.contains("credential_source")) {
@@ -1607,9 +1617,15 @@ fn validateKnownSettingsObject(
         try validateModel(value.string);
     }
     if (object.get("provider")) |value| {
-        if (value != .string or model_provider.parse(value.string) == null) {
-            return error.InvalidSettingsFormat;
-        }
+        const valid = if (value != .string)
+            false
+        else if (model_provider.parse(value.string)) |_|
+            true
+        else if (object.get("customProviders")) |providers_value|
+            providers_value == .object and providers_value.object.get(value.string) != null
+        else
+            false;
+        if (!valid) return error.InvalidSettingsFormat;
     }
     if (object.get("codex_model")) |value| {
         if (value != .string) return error.InvalidSettingsFormat;
@@ -1618,6 +1634,13 @@ fn validateKnownSettingsObject(
     if (object.get("grok_model")) |value| {
         if (value != .string) return error.InvalidSettingsFormat;
         try validateModel(value.string);
+    }
+    if (object.get("custom_model")) |value| {
+        if (value != .string) return error.InvalidSettingsFormat;
+        try validateModel(value.string);
+    }
+    if (object.get("customProviders")) |value| {
+        custom_providers.validateEntriesShaped(value) catch return error.InvalidSettingsFormat;
     }
     if (object.get("permission_mode")) |value| {
         if (value != .string or
@@ -1629,9 +1652,11 @@ fn validateKnownSettingsObject(
         }
     }
     if (object.get("credential_source")) |value| {
-        if (value != .string or types.parseCredentialSource(value.string) == null) {
-            return error.InvalidSettingsFormat;
-        }
+        // The custom key marker is a runtime-only concept; persisting it would
+        // hard-fail settings loading on binaries that predate the variant.
+        const persisted = value == .string and types.parseCredentialSource(value.string) != null and
+            !std.mem.eql(u8, value.string, "custom_api_key");
+        if (!persisted) return error.InvalidSettingsFormat;
     }
     if (object.get("max_agent_steps")) |value| {
         if (value != .integer or value.integer < 0) return error.InvalidSettingsFormat;

@@ -105,6 +105,8 @@ pub const BackgroundRecoveryError = error{ThreadSpawnFailed};
 
 pub const Defaults = struct {
     provider: model_provider.ProviderId,
+    /// Borrowed customProviders entry name when `provider` is `.custom`.
+    custom_provider_name: []const u8 = &.{},
     model: []const u8,
     effort: types.ReasoningEffort,
     fast_mode: bool = false,
@@ -2231,6 +2233,7 @@ fn freshChildState(
         .conversation_language = defaults.conversation_language,
         .preferences = .{
             .provider = defaults.provider,
+            .custom_provider_name = try alloc.dupe(u8, defaults.custom_provider_name),
             .model = model,
             .effort = create.configuration.effort orelse defaults.effort,
             .fast_mode = defaults.fast_mode,

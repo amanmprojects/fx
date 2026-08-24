@@ -30,6 +30,7 @@ const hooks = @import("../hooks/hooks.zig");
 const notification_sound = @import("../notifications/sound.zig");
 const io_mod = @import("../shared/io.zig");
 const config_runtime = @import("../config/config_runtime.zig");
+const custom_providers = @import("../config/custom_providers.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const mcp_elicitation_interaction = @import("../mcp/elicitation_interaction.zig");
@@ -226,6 +227,8 @@ pub const Config = struct {
     codex_model_catalog: ?model_catalog.Provider = null,
     grok_agent_stream: ?agent_stream_provider.Provider = null,
     grok_model_catalog: ?model_catalog.Provider = null,
+    custom_agent_stream: ?agent_stream_provider.Provider = null,
+    custom_model_catalog: ?model_catalog.Provider = null,
     background_process_provider: background_process_provider.Provider =
         background_process_provider.unavailable_provider,
     secret_store: host.SecretStore,
@@ -284,6 +287,10 @@ fn runAskChild(
             .grok = .{
                 .agent_stream_provider = ctx.cfg.grok_agent_stream orelse agent_stream_provider.unavailable_provider,
                 .permission_reviewer_provider = ctx.cfg.grok_permission_reviewer_provider,
+            },
+            .custom = .{
+                .agent_stream_provider = ctx.cfg.custom_agent_stream orelse agent_stream_provider.unavailable_provider,
+                .permission_reviewer_provider = null,
             },
         },
         .system_prompt = ctx.cfg.prompt_policy.system_prompt,
@@ -1057,10 +1064,14 @@ const AskContext = struct {
 
     fn admissionAutoClassifier(self: *AskContext) permission_auto_classifier.Classifier {
         if (self.auto_classifier.enabled()) return self.auto_classifier;
+        // Custom endpoints never receive gateway-shaped auto-review requests;
+        // their permission classification stays local-only.
+        if (self.provider == .custom) return permission_auto_classifier.Classifier.disabled();
         const provider = switch (self.provider) {
             .gateway => self.cfg.permission_reviewer_provider,
             .codex => self.cfg.codex_permission_reviewer_provider,
             .grok => self.cfg.grok_permission_reviewer_provider,
+            .custom => null,
         } orelse
             return permission_auto_classifier.Classifier.disabled();
         return permission_auto_classifier.Classifier.withProvider(provider, .{
@@ -1079,6 +1090,7 @@ const AskContext = struct {
             .gateway => self.cfg.gateway_provider.agent_stream,
             .codex => self.cfg.codex_agent_stream orelse agent_stream_provider.unavailable_provider,
             .grok => self.cfg.grok_agent_stream orelse agent_stream_provider.unavailable_provider,
+            .custom => self.cfg.custom_agent_stream orelse agent_stream_provider.unavailable_provider,
         };
     }
 
@@ -1402,8 +1414,31 @@ fn missingCredentialResult(
         credentials.missing_chatgpt_credential_message
     else if (provider == .grok)
         credentials.missing_grok_credential_message
+    else if (provider == .custom)
+        "fx needs the custom provider's API key in its configured environment variable."
     else
         credentials.missing_credential_message;
+    try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
+    try options.deps.write_stderr(options.deps.stderr_ctx, message);
+    try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
+    return .{
+        .exit_code = 1,
+        .assistant_output = try alloc.dupe(u8, ""),
+        .error_code = "MissingCredentials",
+    };
+}
+
+fn missingCustomCredentialResult(
+    alloc: Allocator,
+    options: RunOptions,
+    api_key_env: []const u8,
+) !PromptRunResult {
+    const message = try std.fmt.allocPrint(
+        alloc,
+        "fx needs the custom provider's API key in ${s}; the variable is unset or empty.",
+        .{api_key_env},
+    );
+    defer alloc.free(message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "fx ask: ");
     try options.deps.write_stderr(options.deps.stderr_ctx, message);
     try options.deps.write_stderr(options.deps.stderr_ctx, "\n");
@@ -1459,7 +1494,11 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
     );
     try checkHeadlessCancellation(options.deps);
 
-    if (!options.continue_recovery and options.resume_target == null and startup.credential == null) {
+    // Custom providers carry no startup credential; their env key is checked
+    // against the configured entry on the routed path below.
+    if (!options.continue_recovery and options.resume_target == null and
+        startup.credential == null and startup.provider != .custom)
+    {
         return missingCredentialResult(alloc, options, startup.provider);
     }
 
@@ -1539,11 +1578,36 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
 
     var routed_credential: ?credentials.Credential = null;
     defer if (routed_credential) |*credential| credential.deinit(alloc);
+    // Custom endpoints resolve endpoint+key from their configured entry; the
+    // resolved chat URL rides the job below.
+    var custom_chat_url: ?[]u8 = null;
+    defer if (custom_chat_url) |chat_url| alloc.free(chat_url);
     const startup_matches_final_model = if (startup.credential) |credential|
         model_provider.authorizesCredential(ctx.provider, credential.source)
     else
         false;
-    const credential: *const credentials.Credential = if (startup_matches_final_model)
+    const credential: *const credentials.Credential = if (ctx.provider == .custom) custom: {
+        var settings = try config_runtime.loadMergedSettings(alloc, ctx.workspace_root);
+        defer settings.deinit(alloc);
+        if (startup.custom_provider_name.len == 0) {
+            return missingCredentialResult(alloc, options, ctx.provider);
+        }
+        const name = startup.custom_provider_name;
+        const entry = custom_providers.find(settings.custom_providers.items, name) orelse
+            return missingCredentialResult(alloc, options, ctx.provider);
+        const token = custom_providers.readApiKey(entry) orelse
+            return missingCustomCredentialResult(alloc, options, entry.api_key_env);
+        custom_chat_url = try std.fmt.allocPrint(
+            alloc,
+            "{s}/chat/completions",
+            .{std.mem.trimEnd(u8, entry.base_url, "/")},
+        );
+        routed_credential = .{
+            .token = try alloc.dupe(u8, token),
+            .source = .custom_api_key,
+        };
+        break :custom &routed_credential.?;
+    } else if (startup_matches_final_model)
         &startup.credential.?
     else routed: {
         const preferred = if (startup.credential) |value| value.source else null;
@@ -1720,7 +1784,9 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         .skills_prompt_section = skills_section,
         .explicit_skills_prompt_section = explicit_skills.text,
         .gateway_retry_count = cfg.gateway_retry_count,
-        .gateway_chat_url = cfg.gateway_chat_url,
+        // Custom jobs stream through their own endpoint; the gateway URL is
+        // ignored by the custom transport's auxiliaries (disabled above).
+        .gateway_chat_url = custom_chat_url orelse cfg.gateway_chat_url,
         .gateway_tools_json = tool_projection.tools_json,
         .custom_tool_guidance = tool_projection.custom_guidance,
         .agent_step_limit = startup.agent_step_limit,
@@ -2005,6 +2071,7 @@ fn resolveModelCapabilities(raw_ctx: *anyopaque, _: Allocator, model: []const u8
         ctx.cfg.gateway_provider.model_catalog,
         ctx.cfg.codex_model_catalog,
         ctx.cfg.grok_model_catalog,
+        ctx.cfg.custom_model_catalog,
     ) orelse return model_capabilities.capabilitiesForModel(model);
     return ctx.capability_resolver.resolve(
         ctx.alloc,
@@ -2023,11 +2090,13 @@ fn selectModelCatalog(
     gateway: model_catalog.Provider,
     codex: ?model_catalog.Provider,
     grok: ?model_catalog.Provider,
+    custom: ?model_catalog.Provider,
 ) ?model_catalog.Provider {
     return switch (provider) {
         .gateway => gateway,
         .codex => codex,
         .grok => grok,
+        .custom => custom,
     };
 }
 
@@ -2046,21 +2115,27 @@ test "provider catalog selection never falls back across origins" {
     var grok_tag: u8 = 0;
     var grok = test_builtin_gateway.model_catalog_provider;
     grok.context = &grok_tag;
+    var custom_tag: u8 = 0;
+    var custom = test_builtin_gateway.model_catalog_provider;
+    custom.context = &custom_tag;
     const cases = [_]struct {
         provider: model_provider.ProviderId,
         codex: ?model_catalog.Provider,
         grok: ?model_catalog.Provider,
+        custom: ?model_catalog.Provider,
         expected_context: ?*anyopaque,
     }{
-        .{ .provider = .gateway, .codex = codex, .grok = grok, .expected_context = &gateway_tag },
-        .{ .provider = .codex, .codex = codex, .grok = grok, .expected_context = &codex_tag },
-        .{ .provider = .codex, .codex = null, .grok = grok, .expected_context = null },
-        .{ .provider = .grok, .codex = codex, .grok = grok, .expected_context = &grok_tag },
-        .{ .provider = .grok, .codex = codex, .grok = null, .expected_context = null },
+        .{ .provider = .gateway, .codex = codex, .grok = grok, .custom = custom, .expected_context = &gateway_tag },
+        .{ .provider = .codex, .codex = codex, .grok = grok, .custom = custom, .expected_context = &codex_tag },
+        .{ .provider = .codex, .codex = null, .grok = grok, .custom = custom, .expected_context = null },
+        .{ .provider = .grok, .codex = codex, .grok = grok, .custom = custom, .expected_context = &grok_tag },
+        .{ .provider = .grok, .codex = codex, .grok = null, .custom = custom, .expected_context = null },
+        .{ .provider = .custom, .codex = codex, .grok = grok, .custom = custom, .expected_context = &custom_tag },
+        .{ .provider = .custom, .codex = codex, .grok = grok, .custom = null, .expected_context = null },
     };
 
     for (cases) |case| {
-        const selected = selectModelCatalog(case.provider, gateway, case.codex, case.grok);
+        const selected = selectModelCatalog(case.provider, gateway, case.codex, case.grok, case.custom);
         if (case.expected_context) |expected| {
             try std.testing.expect(selected != null);
             try std.testing.expect(selected.?.context.? == expected);

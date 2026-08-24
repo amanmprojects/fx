@@ -341,6 +341,8 @@ pub const AdmissionSnapshot = struct {
     source_id: []u8,
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
+    /// Owned customProviders entry name when `provider` is `.custom`.
+    custom_provider_name: []u8 = &.{},
     effort: types.ReasoningEffort,
     permission_mode: types.PermissionMode = .yolo,
     tool_names: [][]u8,
@@ -355,6 +357,8 @@ pub const AdmissionSnapshot = struct {
         alloc.free(self.parent_id);
         alloc.free(self.source_id);
         alloc.free(self.model);
+        if (self.custom_provider_name.len > 0) alloc.free(self.custom_provider_name);
+        if (self.custom_provider_name.len > 0) alloc.free(self.custom_provider_name);
         freeStrings(alloc, self.tool_names);
         self.rules.deinit(alloc);
         types.freePermissionGrantSlice(alloc, self.grants);
@@ -394,6 +398,11 @@ pub const AdmissionSnapshot = struct {
             .source_id = source_id,
             .model = model,
             .provider = self.provider,
+            .custom_provider_name = if (self.custom_provider_name.len > 0)
+                try alloc.dupe(u8, self.custom_provider_name)
+            else
+                &.{},
+
             .effort = self.effort,
             .permission_mode = self.permission_mode,
             .tool_names = tool_names,
@@ -412,6 +421,9 @@ pub const AdmissionInput = struct {
     source_id: []const u8,
     model: []const u8,
     provider: model_provider.ProviderId = .gateway,
+    /// Borrowed customProviders entry name when `provider` is `.custom`.
+    custom_provider_name: []const u8 = &.{},
+
     effort: types.ReasoningEffort,
     permission_mode: types.PermissionMode = .yolo,
     tool_names: []const []const u8 = &.{},

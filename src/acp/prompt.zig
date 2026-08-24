@@ -248,6 +248,8 @@ const AcpContext = struct {
                 .gateway => self.state.cfg.permission_reviewer_provider,
                 .codex => self.state.cfg.codex_permission_reviewer_provider,
                 .grok => self.state.cfg.grok_permission_reviewer_provider,
+                // Custom endpoints never receive gateway-shaped review requests.
+                .custom => null,
             },
             .auto_classifier = self.auto_classifier,
             .subagent_host = self.state.subagent_host,
@@ -705,6 +707,10 @@ pub fn runSubagentChild(
             .grok = .{
                 .agent_stream_provider = server.streamProviderFor(state, .grok),
                 .permission_reviewer_provider = state.cfg.grok_permission_reviewer_provider,
+            },
+            .custom = .{
+                .agent_stream_provider = server.streamProviderFor(state, .custom),
+                .permission_reviewer_provider = null,
             },
         },
         .system_prompt = state.cfg.prompt_policy.system_prompt,

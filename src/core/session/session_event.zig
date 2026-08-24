@@ -54,11 +54,14 @@ pub const SessionStarted = struct {
 
 pub const PreferencesChanged = struct {
     provider: ?model_provider.ProviderId = null,
+    /// Owned customProviders entry name when `provider` is `.custom`.
+    custom_provider_name: ?[]u8 = null,
     model: ?[]u8 = null,
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
 
     fn deinit(self: *PreferencesChanged, alloc: Allocator) void {
+        if (self.custom_provider_name) |name| alloc.free(name);
         if (self.model) |model| alloc.free(model);
         self.* = undefined;
     }
@@ -907,6 +910,7 @@ fn applyDelta(
             var current = &(state.* orelse return error.MissingSessionStarted);
             var proposed = current.*;
             if (payload.provider) |provider| proposed.preferences.provider = provider;
+            if (payload.custom_provider_name) |name| proposed.preferences.custom_provider_name = name;
             if (payload.model) |model| proposed.preferences.model = model;
             if (payload.effort) |effort| proposed.preferences.effort = effort;
             if (payload.fast_mode) |fast_mode| proposed.preferences.fast_mode = fast_mode;
@@ -919,6 +923,18 @@ fn applyDelta(
             if (model_copy) |copy| {
                 alloc.free(current.preferences.model);
                 current.preferences.model = copy;
+            }
+            if (payload.custom_provider_name) |owned_name| {
+                if (current.preferences.custom_provider_name.len > 0) {
+                    alloc.free(current.preferences.custom_provider_name);
+                }
+                current.preferences.custom_provider_name = owned_name;
+            } else if (payload.provider != null and payload.custom_provider_name == null) {
+                // A provider change without a new name clears a stale entry.
+                if (current.preferences.custom_provider_name.len > 0) {
+                    alloc.free(current.preferences.custom_provider_name);
+                    current.preferences.custom_provider_name = &.{};
+                }
             }
             if (payload.provider) |provider| current.preferences.provider = provider;
             if (payload.effort) |effort| current.preferences.effort = effort;
@@ -1125,6 +1141,12 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
                 try writeJsonString(writer, @tagName(provider));
                 wrote = true;
             }
+            if (payload.custom_provider_name) |name| {
+                if (wrote) try writer.writeByte(',');
+                try writer.writeAll("\"custom_provider_name\":");
+                try writeJsonString(writer, name);
+                wrote = true;
+            }
             if (payload.model) |model| {
                 if (wrote) try writer.writeByte(',');
                 try writer.writeAll("\"model\":");
@@ -1265,8 +1287,8 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
         },
         .preferences_changed => blk: {
             const object = try requireObject(value);
-            if (object.count() == 0 or object.count() > 4) return error.InvalidEventFrame;
-            try rejectUnknownKeys(object, &.{ "provider", "model", "effort", "fast_mode" });
+            if (object.count() == 0 or object.count() > 5) return error.InvalidEventFrame;
+            try rejectUnknownKeys(object, &.{ "provider", "custom_provider_name", "model", "effort", "fast_mode" });
             const provider = if (object.get("provider")) |provider_value| provider_blk: {
                 if (provider_value != .string) return error.InvalidEventFrame;
                 break :provider_blk model_provider.parse(provider_value.string) orelse return error.InvalidEventFrame;
@@ -1279,8 +1301,17 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
             else
                 null;
             const fast_mode = if (object.get("fast_mode")) |_| try requireBool(object, "fast_mode") else null;
+            const custom_provider_name = if (object.get("custom_provider_name")) |_| name_blk: {
+                const owned = try dupeString(alloc, object, "custom_provider_name");
+                if (owned.len == 0 or provider == null or provider.? != .custom) {
+                    return error.InvalidEventFrame;
+                }
+                break :name_blk owned;
+            } else null;
+            errdefer if (custom_provider_name) |owned| alloc.free(owned);
             break :blk .{ .preferences_changed = .{
                 .provider = provider,
+                .custom_provider_name = custom_provider_name,
                 .model = model,
                 .effort = effort,
                 .fast_mode = fast_mode,

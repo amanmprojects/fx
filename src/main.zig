@@ -42,6 +42,7 @@ const statusline_identity = @import("core/workspace/statusline_identity.zig");
 const collections = @import("core/shared/collections.zig");
 const agent_steps = @import("core/config/agent_steps.zig");
 const config_runtime = @import("core/config/config_runtime.zig");
+const custom_providers = @import("core/config/custom_providers.zig");
 const model_provider = @import("core/config/model_provider.zig");
 const js_host_prompt_history = @import("core/session/js_host_prompt_history.zig");
 const model_capabilities = @import("core/config/model_capabilities.zig");
@@ -52,6 +53,7 @@ const builtin_context = @import("builtins/context.zig");
 const builtin_gateway = @import("builtins/gateway.zig");
 const builtin_providers = @import("builtins/providers.zig");
 const openai_codex_models = @import("gateway/openai_codex_models.zig");
+const openai_compatible_models = @import("gateway/openai_compatible_models.zig");
 const openai_codex_permission_reviewer = @import("gateway/openai_codex_permission_reviewer.zig");
 const xai_grok_models = @import("gateway/xai_grok_models.zig");
 const xai_grok_permission_reviewer = @import("gateway/xai_grok_permission_reviewer.zig");
@@ -1252,6 +1254,26 @@ const App = struct {
         return true;
     }
 
+    /// Resolves the active custom provider entry into a chat-completions
+    /// endpoint and env key, both caller-owned. Returns null when the key is
+    /// absent so callers surface the standard missing-credential flow.
+    fn resolveCustomJobRoute(self: *App, alloc: Allocator) !?struct { chat_url: []u8, api_key: []u8 } {
+        const name = provider_runtime.customName(self) orelse return null;
+        var settings = try config_runtime.loadMergedSettings(alloc, self.workspace_root);
+        defer settings.deinit(alloc);
+        const entry = custom_providers.find(settings.custom_providers.items, name) orelse
+            return error.UnknownCustomProvider;
+        const key = custom_providers.readApiKey(entry) orelse return null;
+        const chat_url = try std.fmt.allocPrint(
+            alloc,
+            "{s}/chat/completions",
+            .{std.mem.trimEnd(u8, entry.base_url, "/")},
+        );
+        errdefer alloc.free(chat_url);
+        const api_key = try alloc.dupe(u8, key);
+        return .{ .chat_url = chat_url, .api_key = api_key };
+    }
+
     fn snapshotAndQueuePrompt(
         self: *App,
         prompt: []const u8,
@@ -1267,16 +1289,36 @@ const App = struct {
         const model_copy = try std.heap.c_allocator.dupe(u8, self.provider_selection.selection().model);
         errdefer std.heap.c_allocator.free(model_copy);
 
-        const gateway_credential = self.auth.gatewayCredential() orelse return error.MissingApiKey;
-        const api_key_copy = try std.heap.c_allocator.dupe(u8, gateway_credential.api_key);
+        const selected_provider = self.provider_selection.selection().provider;
+        var chat_url_override: ?[]u8 = null;
+        errdefer if (chat_url_override) |chat_url| std.heap.c_allocator.free(chat_url);
+        var credential_source: ?types.CredentialSource = null;
+        const api_key_copy = blk: {
+            if (selected_provider == .custom) {
+                // Custom endpoints resolve their route and env key per prompt;
+                // the gateway credential store is not consulted.
+                const route = try self.resolveCustomJobRoute(std.heap.c_allocator) orelse
+                    return error.MissingApiKey;
+                chat_url_override = route.chat_url;
+                credential_source = .custom_api_key;
+                break :blk route.api_key;
+            }
+            const gateway_credential = self.auth.gatewayCredential() orelse return error.MissingApiKey;
+            credential_source = gateway_credential.source;
+            break :blk try std.heap.c_allocator.dupe(u8, gateway_credential.api_key);
+        };
         errdefer secret.zeroAndFree(std.heap.c_allocator, api_key_copy);
 
-        const gateway_team_copy = if (gateway_credential.gateway_team) |team|
-            try std.heap.c_allocator.dupe(u8, team)
-        else
-            null;
+        const gateway_team_copy = blk2: {
+            if (selected_provider == .custom) break :blk2 null;
+            const gateway_credential = self.auth.gatewayCredential() orelse break :blk2 null;
+            const team = gateway_credential.gateway_team orelse break :blk2 null;
+            break :blk2 try std.heap.c_allocator.dupe(u8, team);
+        };
         errdefer if (gateway_team_copy) |team| std.heap.c_allocator.free(team);
-        const account_id_copy = if (self.auth.accountId()) |account_id|
+        const account_id_copy = if (selected_provider == .custom)
+            null
+        else if (self.auth.accountId()) |account_id|
             try std.heap.c_allocator.dupe(u8, account_id)
         else
             null;
@@ -1351,9 +1393,10 @@ const App = struct {
             .authorized_image_catalog = authorized_image_catalog,
             .model = model_copy,
             .provider = self.provider_selection.selection().provider,
+            .chat_url_override = chat_url_override,
             .api_key = api_key_copy,
             .gateway_team = gateway_team_copy,
-            .credential_source = gateway_credential.source,
+            .credential_source = credential_source,
             .account_id = account_id_copy,
             .permission_mode = self.permission_engine.mode,
             .history = history_copy,
@@ -1608,6 +1651,14 @@ const App = struct {
                 else
                     null,
             },
+            // Custom endpoints never receive gateway-shaped review requests.
+            .custom = .{
+                .agent_stream_provider = if (comptime host_target.is_wasm)
+                    agent_stream_provider.unavailable_provider
+                else
+                    builtin_providers.agentStream(.custom),
+                .permission_reviewer_provider = null,
+            },
         };
     }
 
@@ -1724,6 +1775,9 @@ const App = struct {
     }
 
     pub fn startModelCacheWarmup(self: *App) void {
+        // No third-party requests at startup for custom providers; discovery
+        // stays lazy behind /models and manual ids always work.
+        if (provider_runtime.provider(self) == .custom) return;
         if (comptime host_profile.cooperative_agent) {
             if (self.auth.credentialNeedsRefresh()) {
                 debug_trace.logf("auth", "model_cache_warmup_deferred reason=credential_refresh_required", .{});
@@ -1849,11 +1903,17 @@ const App = struct {
     }
 
     pub fn processQueuedPrompt(self: *App, job: QueuedPrompt) !void {
+        // Custom jobs carry their resolved endpoint from queue time; every
+        // other provider uses the gateway default (ignored by codex/grok).
+        const chat_url = if (job.provider == .custom)
+            (job.chat_url_override orelse builtin_gateway.defaultChatUrl())
+        else
+            builtin_gateway.defaultChatUrl();
         AgentAppRuntime.processQueuedPrompt(
             self,
             job,
             builtin_gateway.retry_count,
-            builtin_gateway.defaultChatUrl(),
+            chat_url,
         ) catch |err| {
             if (err == error.TurnFinalizationDeliveryFailed) return;
             return err;
@@ -3241,6 +3301,8 @@ fn fullEntryConfig() app_entry_runtime.Config {
         .grok_agent_stream = builtin_providers.agentStream(.grok),
         .grok_cli_model_catalog = xai_grok_models.cli_model_catalog_provider,
         .grok_model_catalog = xai_grok_models.model_catalog_provider,
+        .custom_agent_stream = builtin_providers.agentStream(.custom),
+        .custom_model_catalog = openai_compatible_models.model_catalog_provider,
         .background_process_provider = background_process.provider,
         .url_opener = url_opener.native_opener,
         .secret_store = native_host.secret_store,
@@ -3284,6 +3346,8 @@ fn localEntryConfig() app_entry_runtime.Config {
         .grok_agent_stream = builtin_providers.agentStream(.grok),
         .grok_cli_model_catalog = xai_grok_models.cli_model_catalog_provider,
         .grok_model_catalog = xai_grok_models.model_catalog_provider,
+        .custom_agent_stream = builtin_providers.agentStream(.custom),
+        .custom_model_catalog = openai_compatible_models.model_catalog_provider,
         .background_process_provider = background_process.provider,
         .url_opener = url_opener.native_opener,
         .secret_store = native_host.secret_store,
@@ -3324,6 +3388,8 @@ fn emptyEntryConfig() app_entry_runtime.Config {
         .grok_agent_stream = builtin_providers.agentStream(.grok),
         .grok_cli_model_catalog = xai_grok_models.cli_model_catalog_provider,
         .grok_model_catalog = xai_grok_models.model_catalog_provider,
+        .custom_agent_stream = builtin_providers.agentStream(.custom),
+        .custom_model_catalog = openai_compatible_models.model_catalog_provider,
         .background_process_provider = background_process.provider,
         .url_opener = url_opener.native_opener,
         .secret_store = native_host.secret_store,

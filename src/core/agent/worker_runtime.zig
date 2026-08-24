@@ -61,6 +61,12 @@ pub const QueuedPrompt = struct {
     authorized_image_catalog: []types.ImageAttachment = &.{},
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
+    /// Resolved chat-completions endpoint for `.custom` jobs; null keeps the
+    /// gateway default. Set at queue time so the job survives provider switches.
+    chat_url_override: ?[]u8 = null,
+    /// Active customProviders entry name for `.custom` jobs; borrowed for the
+    /// lifetime of the job (owned by the app's provider selection).
+    custom_provider_name: []const u8 = &.{},
     api_key: []u8,
     gateway_team: ?[]u8 = null,
     credential_source: ?types.CredentialSource = null,
@@ -1953,6 +1959,7 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     types.freeImageAttachmentSlice(alloc, prompt.images);
     types.freeImageAttachmentSlice(alloc, prompt.authorized_image_catalog);
     alloc.free(prompt.model);
+    if (prompt.chat_url_override) |chat_url| alloc.free(chat_url);
     secret.zeroAndFree(alloc, prompt.api_key);
     if (prompt.gateway_team) |team| alloc.free(team);
     if (prompt.account_id) |account_id| alloc.free(account_id);

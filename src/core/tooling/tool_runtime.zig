@@ -137,6 +137,8 @@ pub const Context = struct {
     credential_source: ?types.CredentialSource = null,
     account_id: ?[]const u8 = null,
     provider: model_provider.ProviderId = .gateway,
+    /// Borrowed active customProviders entry name when `provider` is `.custom`.
+    custom_provider_name: []const u8 = &.{},
     oauth_transport: oauth_transport.Provider = oauth_transport.unavailable_provider,
     secret_store: host_mod.SecretStore = host_mod.unavailable_secret_store,
     model: []const u8,
@@ -1668,6 +1670,7 @@ fn executeSubagentProvider(
         .root_user_evidence_complete = ctx.root_user_evidence_complete,
         .defaults = .{
             .provider = ctx.provider,
+            .custom_provider_name = ctx.custom_provider_name,
             .model = ctx.model,
             .effort = ctx.effort,
             .fast_mode = ctx.fast_mode,
