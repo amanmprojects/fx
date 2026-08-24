@@ -76,35 +76,40 @@ pub fn Runtime(comptime App: type) type {
                 @hasDecl(@TypeOf(app.auth), "selectForProvider"))
             {
                 const provider = provider_runtime.provider(app);
-                const required_source: credentials.Source = switch (provider) {
-                    .codex => .chatgpt_subscription,
-                    .grok => .grok_subscription,
-                    .gateway => app.auth.credentialSource() orelse .fx_login,
-                    // Resolved per entry at request time; the marker only
-                    // signals which credential class this prompt expects.
-                    .custom => .custom_api_key,
-                };
-                const route_change = app.auth.selectForProvider(app.alloc, provider) catch |err| switch (err) {
-                    error.OutOfMemory => return err,
-                    else => return recoverCredentialFailure(app, required_source, err),
-                };
-                if (route_change) |changed| {
-                    applyCredentialChange(app, changed);
-                } else if (!model_provider.authorizesCredential(provider, app.auth.credentialSource())) {
-                    try app.writeDomainNotice(.{
-                        .topic = "auth",
-                        .tone = .warning,
-                        .body = if (provider == .grok)
-                            credentials.missing_grok_interactive_credential_message
-                        else if (provider == .codex)
-                            credentials.missing_chatgpt_interactive_credential_message
-                        else
-                            credentials.missing_interactive_credential_message,
-                    }, true);
-                    app.shell.render_requests.request(.footer);
-                    return false;
+                // Custom endpoints resolve their env-var key per request; there
+                // is no stored credential for this gate to inspect.
+                if (provider != .custom) {
+                    const required_source: credentials.Source = switch (provider) {
+                        .codex => .chatgpt_subscription,
+                        .grok => .grok_subscription,
+                        .gateway => app.auth.credentialSource() orelse .fx_login,
+                        // Resolved per entry at request time; the marker only
+                        // signals which credential class this prompt expects.
+                        .custom => .custom_api_key,
+                    };
+                    const route_change = app.auth.selectForProvider(app.alloc, provider) catch |err| switch (err) {
+                        error.OutOfMemory => return err,
+                        else => return recoverCredentialFailure(app, required_source, err),
+                    };
+                    if (route_change) |changed| {
+                        applyCredentialChange(app, changed);
+                    } else if (!model_provider.authorizesCredential(provider, app.auth.credentialSource())) {
+                        try app.writeDomainNotice(.{
+                            .topic = "auth",
+                            .tone = .warning,
+                            .body = if (provider == .grok)
+                                credentials.missing_grok_interactive_credential_message
+                            else if (provider == .codex)
+                                credentials.missing_chatgpt_interactive_credential_message
+                            else
+                                credentials.missing_interactive_credential_message,
+                        }, true);
+                        app.shell.render_requests.request(.footer);
+                        return false;
+                    }
                 }
             }
+            if (provider_runtime.provider(app) == .custom) return true;
             if (app.auth.credentialSource() != null) return true;
 
             const auth_view = app.auth.view();
@@ -1129,6 +1134,7 @@ pub fn Runtime(comptime App: type) type {
                 return false;
             }
             if (!try ensurePromptCredential(app)) return false;
+            if (provider_runtime.provider(app) == .custom) return true;
             return preparePromptCredential(app);
         }
 

@@ -230,7 +230,9 @@ pub fn Runtime(comptime App: type) type {
                 };
             }
             const startup_auth_view = app.auth.view();
-            if (startup_auth_view.active_source == null and !startup_auth_view.onboarding_skipped) {
+            if (startup_auth_view.active_source == null and !startup_auth_view.onboarding_skipped and
+                startup.provider != .custom)
+            {
                 app.auth.openOnboardingPicker(app.alloc);
             }
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
