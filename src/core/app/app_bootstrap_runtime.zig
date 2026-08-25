@@ -7,6 +7,7 @@ const app_render_runtime = @import("app_render_runtime.zig");
 const app_runtime_setup = @import("app_runtime_setup.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const app_auth_runtime = @import("app_auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -233,7 +234,10 @@ pub fn Runtime(comptime App: type) type {
             if (startup_auth_view.active_source == null and !startup_auth_view.onboarding_skipped and
                 startup.provider != .custom)
             {
+                app_auth_runtime.Runtime(App).syncCustomProviderEntry(app);
                 app.auth.openOnboardingPicker(app.alloc);
+            } else {
+                app_auth_runtime.Runtime(App).syncCustomProviderEntry(app);
             }
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.

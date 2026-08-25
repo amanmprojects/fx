@@ -1255,15 +1255,18 @@ const App = struct {
     }
 
     /// Resolves the active custom provider entry into a chat-completions
-    /// endpoint and env key, both caller-owned. Returns null when the key is
-    /// absent so callers surface the standard missing-credential flow.
+    /// endpoint and key, both caller-owned. The key resolves from the saved
+    /// login credential first, then the configured env var. Returns null when
+    /// neither source has one so callers surface the missing-credential flow.
     fn resolveCustomJobRoute(self: *App, alloc: Allocator) !?struct { chat_url: []u8, api_key: []u8 } {
         const name = provider_runtime.customName(self) orelse return null;
         var settings = try config_runtime.loadMergedSettings(alloc, self.workspace_root);
         defer settings.deinit(alloc);
         const entry = custom_providers.find(settings.custom_providers.items, name) orelse
             return error.UnknownCustomProvider;
-        const key = custom_providers.readApiKey(entry) orelse return null;
+        const resolved = try custom_providers.resolveApiKey(alloc, entry);
+        const key = resolved orelse return null;
+        errdefer secret.zeroAndFree(alloc, @constCast(key));
         const chat_url = try std.fmt.allocPrint(
             alloc,
             "{s}/chat/completions",
@@ -1271,6 +1274,7 @@ const App = struct {
         );
         errdefer alloc.free(chat_url);
         const api_key = try alloc.dupe(u8, key);
+        secret.zeroAndFree(alloc, @constCast(key));
         return .{ .chat_url = chat_url, .api_key = api_key };
     }
 

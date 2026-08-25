@@ -1435,7 +1435,7 @@ fn missingCustomCredentialResult(
 ) !PromptRunResult {
     const message = try std.fmt.allocPrint(
         alloc,
-        "fx needs the custom provider's API key in ${s}; the variable is unset or empty.",
+        "fx needs the custom provider's API key. Save one with `fx login`, or set ${s}; currently neither is available.",
         .{api_key_env},
     );
     defer alloc.free(message);
@@ -1595,8 +1595,14 @@ fn runPromptInternal(alloc: Allocator, prompt: []const u8, permission_override: 
         const name = startup.custom_provider_name;
         const entry = custom_providers.find(settings.custom_providers.items, name) orelse
             return missingCredentialResult(alloc, options, ctx.provider);
-        const token = custom_providers.readApiKey(entry) orelse
+        const token = (try custom_providers.resolveApiKey(alloc, entry)) orelse
             return missingCustomCredentialResult(alloc, options, entry.api_key_env);
+        // routed_credential below duplicates the token; the resolved copy is
+        // zeroed here so only one live copy remains.
+        defer {
+            @memset(token, 0);
+            alloc.free(token);
+        }
         custom_chat_url = try std.fmt.allocPrint(
             alloc,
             "{s}/chat/completions",

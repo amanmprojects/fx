@@ -6,6 +6,7 @@ const grok_oauth = @import("grok_oauth.zig");
 const host = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const login_flow = @import("login_flow.zig");
+const custom_providers = @import("../config/custom_providers.zig");
 const model_provider = @import("../config/model_provider.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const secret = @import("secret.zig");
@@ -38,6 +39,8 @@ const StoredKeyStoreFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror
 const max_api_key_entry_bytes: usize = 8 * 1024;
 const max_api_key_mask_glyphs: usize = 32;
 const max_team_query_bytes: usize = 256;
+const max_custom_provider_name_bytes: usize = 64;
+const max_custom_login_label_bytes: usize = 96;
 
 fn sourceLabelOrMissing(source: ?credentials.Source) []const u8 {
     return credentials.sourceLabel(source orelse return "missing");
@@ -158,6 +161,9 @@ pub const AcquisitionAction = enum {
     /// Clears a remembered choice so resolution returns to plain precedence.
     /// Without it the only way back would be editing settings.json by hand.
     automatic,
+    /// Opens masked key entry for the active customProviders endpoint. The key
+    /// is stored per provider in the profile instead of an env var.
+    custom_login,
 };
 
 pub const PickerStage = enum {
@@ -181,6 +187,9 @@ pub const ApiKeySaveStart = enum {
 pub const ApiKeySaveResult = union(enum) {
     empty,
     saved: bool,
+    /// A custom-provider key was stored; there is no gateway credential to
+    /// adopt, and the next request resolves it from the profile store.
+    saved_custom,
     gateway_refused,
     gateway_unavailable,
     store_failed,
@@ -196,6 +205,7 @@ pub const ApiKeySaveOutcome = union(enum) {
     gateway_unavailable,
     store_failed,
     reload_failed,
+    saved_custom,
     loaded: credentials.Credential,
 
     pub fn deinit(self: *ApiKeySaveOutcome, alloc: Allocator) void {
@@ -207,8 +217,11 @@ pub const ApiKeySaveOutcome = union(enum) {
     }
 };
 
+const ApiKeySaveMode = enum { gateway, custom };
+
 const ApiKeySaveDeps = struct {
     ctx: ?*anyopaque = null,
+    mode: ApiKeySaveMode = .gateway,
     validator: api_key_validator.Provider = api_key_validator.unavailable_provider,
     store: StoredKeyStoreFn = storeUnavailableSecret,
     loader: CredentialLoaderFn = loadCredentialSource,
@@ -217,6 +230,18 @@ const ApiKeySaveDeps = struct {
 /// The whole save sequence with no runtime state, so outcome behaviour can be
 /// tested synchronously while the worker owns only threading.
 fn performApiKeySave(alloc: Allocator, key: []const u8, deps: ApiKeySaveDeps) ApiKeySaveOutcome {
+    switch (deps.mode) {
+        .custom => {
+            // Custom endpoints cannot pre-validate a key against the AI
+            // Gateway; the first request is the validation. Store and report.
+            deps.store(deps.ctx, alloc, key) catch |err| {
+                debug_trace.logf("auth", "api key save failed step=store_custom err={s}", .{@errorName(err)});
+                return .store_failed;
+            };
+            return .saved_custom;
+        },
+        .gateway => {},
+    }
     switch (deps.validator.validate(alloc, key)) {
         .accepted => {},
         .refused => return .gateway_refused,
@@ -379,19 +404,26 @@ pub const PickerView = struct {
     sign_in: login_flow.SignInSnapshot = .{},
     sign_in_source: credentials.Source = .fx_login,
     api_key_mask_count: usize = 0,
+    /// Name of the active customProviders entry; empty when none is active.
+    /// Backed by the runtime's fixed buffer.
+    custom_provider_name: []const u8 = &.{},
+    /// Pre-rendered "Sign in to <name>" label for the `.custom_login` row.
+    custom_login_label: []const u8 = &.{},
+    api_key_custom_entry: bool = false,
 
     pub fn activeSourceLabel(self: PickerView) []const u8 {
         return sourceLabelOrMissing(self.active_source);
     }
 
     pub fn choiceCount(self: PickerView) usize {
+        const custom_row: usize = if (self.custom_provider_name.len > 0) 1 else 0;
         return switch (self.stage) {
             .root => if (self.include_skip)
-                if (comptime host_target.is_wasm) 2 else 4
+                if (comptime host_target.is_wasm) 2 else 4 + custom_row
             else if (comptime host_target.is_wasm)
                 4
             else
-                7,
+                7 + custom_row,
             .provider => if (comptime host_target.is_wasm) 2 else 3,
             .sign_in, .api_key => 0,
             .change_team => blk: {
@@ -418,7 +450,11 @@ pub const PickerView = struct {
                     0 => .{ .action = .login },
                     1 => .{ .action = .chatgpt_login },
                     2 => .{ .action = .grok_login },
-                    3 => .{ .action = .setup },
+                    3 => if (self.custom_provider_name.len > 0)
+                        .{ .action = .custom_login }
+                    else
+                        .{ .action = .setup },
+                    4 => if (self.custom_provider_name.len > 0) .{ .action = .setup } else null,
                     else => null,
                 }
             else if (comptime host_target.is_wasm)
@@ -433,10 +469,23 @@ pub const PickerView = struct {
                 0 => .{ .action = .login },
                 1 => .{ .action = .chatgpt_login },
                 2 => .{ .action = .grok_login },
-                3 => .{ .action = .setup },
-                4 => .{ .action = .switch_provider },
-                5 => .{ .action = .change_team },
-                6 => .{ .action = .switch_credential },
+                3 => if (self.custom_provider_name.len > 0)
+                    .{ .action = .custom_login }
+                else
+                    .{ .action = .setup },
+                4 => if (self.custom_provider_name.len > 0)
+                    .{ .action = .setup }
+                else
+                    .{ .action = .switch_provider },
+                5 => if (self.custom_provider_name.len > 0)
+                    .{ .action = .switch_provider }
+                else
+                    .{ .action = .change_team },
+                6 => if (self.custom_provider_name.len > 0)
+                    .{ .action = .change_team }
+                else
+                    .{ .action = .switch_credential },
+                7 => if (self.custom_provider_name.len > 0) .{ .action = .switch_credential } else null,
                 else => null,
             },
             .provider => switch (index) {
@@ -487,6 +536,10 @@ pub const PickerView = struct {
                 .chatgpt_login => "Sign in with Codex",
                 .grok_login => "Sign in with Grok",
                 .setup => if (self.include_skip) "Add an API key" else "API key",
+                .custom_login => if (self.custom_login_label.len > 0)
+                    self.custom_login_label
+                else
+                    "Sign in to custom provider",
                 .change_team => "Change team",
                 .switch_credential => "Switch credential",
                 .switch_provider => "Switch provider",
@@ -504,6 +557,7 @@ pub const PickerView = struct {
                 .login => if (self.fx_login_session_available) "connected" else "",
                 .chatgpt_login => if (self.available_sources.contains(.chatgpt_subscription)) "connected" else "",
                 .grok_login => if (self.available_sources.contains(.grok_subscription)) "connected" else "",
+                .custom_login => if (self.api_key_custom_entry) "" else "enter and save a key",
                 .setup, .switch_credential, .switch_provider => "",
                 .automatic => "use normal precedence",
                 .change_team => if (self.fx_login_session_available) "choose a team" else "sign in first",
@@ -766,7 +820,12 @@ pub const Runtime = struct {
     sign_in_returns_to_root: bool = false,
     api_key_input: std.ArrayList(u8) = .empty,
     api_key_returns_to_root: bool = false,
+    api_key_custom_entry: bool = false,
     api_key_save: ApiKeySaveRuntime = .{},
+    custom_provider_name_buf: [max_custom_provider_name_bytes]u8 = undefined,
+    custom_provider_name_len: usize = 0,
+    custom_login_label_buf: [max_custom_login_label_bytes]u8 = undefined,
+    custom_login_label_len: usize = 0,
 
     pub fn init(
         validator: api_key_validator.Provider,
@@ -977,6 +1036,9 @@ pub const Runtime = struct {
             .sign_in = self.sign_in_flow.snapshot(),
             .sign_in_source = self.sign_in_source,
             .api_key_mask_count = @min(self.api_key_input.items.len, max_api_key_mask_glyphs),
+            .custom_provider_name = self.customProviderName(),
+            .custom_login_label = self.customLoginLabel(),
+            .api_key_custom_entry = self.api_key_custom_entry,
         };
     }
 
@@ -1077,6 +1139,44 @@ pub const Runtime = struct {
         self.picker_stage = .api_key;
         self.picker_selection = null;
         self.api_key_returns_to_root = returns_to_root;
+        self.api_key_custom_entry = false;
+    }
+
+    /// Records the active customProviders entry so the auth picker can offer a
+    /// dedicated sign-in row and route key saves to the per-provider store.
+    /// An empty name clears the row.
+    pub fn setCustomProviderEntry(self: *Self, name: []const u8) void {
+        const copied = @min(name.len, max_custom_provider_name_bytes);
+        @memcpy(self.custom_provider_name_buf[0..copied], name[0..copied]);
+        self.custom_provider_name_len = copied;
+        const label = std.fmt.bufPrint(
+            &self.custom_login_label_buf,
+            "Sign in to {s}",
+            .{self.customProviderName()},
+        ) catch "";
+        const label_len = @min(label.len, max_custom_login_label_bytes);
+        if (label.ptr != &self.custom_login_label_buf) {
+            @memcpy(self.custom_login_label_buf[0..label_len], label[0..label_len]);
+        }
+        self.custom_login_label_len = if (label.len > max_custom_login_label_bytes)
+            max_custom_login_label_bytes
+        else
+            label.len;
+    }
+
+    pub fn customProviderName(self: *const Self) []const u8 {
+        return self.custom_provider_name_buf[0..self.custom_provider_name_len];
+    }
+
+    fn customLoginLabel(self: *const Self) []const u8 {
+        return self.custom_login_label_buf[0..self.custom_login_label_len];
+    }
+
+    /// Opens masked key entry that persists to the per-provider profile store
+    /// instead of the AI Gateway credential.
+    pub fn openCustomApiKeyPickerFromRoot(self: *Self, alloc: Allocator) void {
+        self.openApiKeyPickerWithParent(alloc, true);
+        self.api_key_custom_entry = true;
     }
 
     pub fn openSignInPicker(self: *Self, alloc: Allocator) !bool {
@@ -1177,6 +1277,13 @@ pub const Runtime = struct {
     /// store write can block for seconds on a locked keychain, and the gateway
     /// check is a network round trip; neither may run on the event loop.
     pub fn beginApiKeySave(self: *Self, alloc: Allocator) ApiKeySaveStart {
+        if (self.api_key_custom_entry) {
+            return self.beginApiKeySaveWithDeps(alloc, .{
+                .ctx = self,
+                .mode = .custom,
+                .store = storeCustomProviderSecret,
+            });
+        }
         return self.beginApiKeySaveWithDeps(alloc, .{
             .ctx = self,
             .validator = self.api_key_validator,
@@ -1214,6 +1321,10 @@ pub const Runtime = struct {
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
             .reload_failed => .reload_failed,
+            .saved_custom => blk: {
+                outcome = .reload_failed;
+                break :blk .saved_custom;
+            },
             .loaded => |*credential| blk: {
                 var owned = credential.*;
                 outcome = .reload_failed;
@@ -1312,6 +1423,9 @@ pub const Runtime = struct {
                     // Only reachable from the switch screen, never the root.
                     .automatic => unreachable,
                     .login, .chatgpt_login, .grok_login => self.closePicker(alloc),
+                    // The app layer opens the custom key entry stage; closing
+                    // here keeps the root picker behind it consistent.
+                    .custom_login => {},
                 },
                 .team => unreachable,
             },
@@ -1571,6 +1685,7 @@ pub const Runtime = struct {
             self.api_key_input = .empty;
         }
         self.api_key_returns_to_root = false;
+        self.api_key_custom_entry = false;
         if (byte_count > 0) {
             debug_trace.logf(
                 "auth",
@@ -1603,6 +1718,23 @@ fn loadRuntimeCredentialSource(raw: ?*anyopaque, alloc: Allocator, source: crede
 fn storeRuntimeSecret(raw: ?*anyopaque, alloc: Allocator, value: []const u8) !void {
     const self: *Runtime = @ptrCast(@alignCast(raw.?));
     return self.secret_store.store(alloc, value);
+}
+
+/// Persists the entered key under the active customProviders entry's name in
+/// the profile key directory. The entry name was validated when settings were
+/// parsed, so it is safe as a file name component here.
+fn storeCustomProviderSecret(raw: ?*anyopaque, alloc: Allocator, value: []const u8) !void {
+    const self: *Runtime = @ptrCast(@alignCast(raw.?));
+    const name = self.customProviderName();
+    if (name.len == 0) return error.CustomProviderEntryMissing;
+    var entry = custom_providers.Entry{
+        .name = try alloc.dupe(u8, name),
+        .base_url = &.{},
+        .api_key_env = &.{},
+        .wire = .openai_chat_completions,
+    };
+    defer entry.deinit(alloc);
+    try custom_providers.writeStoredApiKey(alloc, &entry, value);
 }
 
 fn storeUnavailableSecret(_: ?*anyopaque, _: Allocator, _: []const u8) !void {
@@ -2715,6 +2847,7 @@ test "api key stage zeroes its allocation on every exit path" {
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
             .loaded => .{ .saved = true },
+            .saved_custom => .saved_custom,
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
@@ -2744,6 +2877,7 @@ test "api key stage zeroes its allocation on every exit path" {
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
             .loaded => .{ .saved = true },
+            .saved_custom => .saved_custom,
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
@@ -2773,6 +2907,7 @@ test "api key stage zeroes its allocation on every exit path" {
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
             .loaded => .{ .saved = true },
+            .saved_custom => .saved_custom,
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
@@ -2802,6 +2937,7 @@ test "api key stage zeroes its allocation on every exit path" {
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
             .loaded => .{ .saved = true },
+            .saved_custom => .saved_custom,
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
@@ -2831,6 +2967,7 @@ test "api key stage zeroes its allocation on every exit path" {
         runtime.exitApiKeyStage(alloc, .saved);
         const result: ApiKeySaveResult = switch (outcome) {
             .loaded => .{ .saved = true },
+            .saved_custom => .saved_custom,
             .gateway_refused => .gateway_refused,
             .gateway_unavailable => .gateway_unavailable,
             .store_failed => .store_failed,
@@ -2862,4 +2999,114 @@ test "api key stage zeroes its allocation on every exit path" {
         runtime.deinit(alloc);
         try expectApiKeyAllocationCleared(&runtime, &backing, sentinel);
     }
+}
+
+test "custom provider entry adds a sign-in row and routes saves to the profile store" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const previous_map = io_mod.environMap();
+    defer if (previous_map) |map| io_mod.setEnvironMap(map);
+    var home_map = std.process.Environ.Map.init(alloc);
+    defer home_map.deinit();
+    try home_map.put("HOME", home);
+    io_mod.setEnvironMap(&home_map);
+
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    runtime.openPicker(alloc);
+
+    // No active custom entry: the root picker keeps its built-in rows.
+    const plain_view = runtime.pickerView();
+    if (comptime !host_target.is_wasm) {
+        try std.testing.expectEqual(@as(usize, 7), plain_view.choiceCount());
+        try std.testing.expect((Choice{ .action = .setup }).eql(plain_view.choiceAt(3).?));
+    }
+
+    runtime.setCustomProviderEntry("quick-gateway");
+    const view = runtime.pickerView();
+    if (comptime !host_target.is_wasm) {
+        try std.testing.expectEqual(@as(usize, 8), view.choiceCount());
+        try std.testing.expect((Choice{ .action = .custom_login }).eql(view.choiceAt(3).?));
+        try std.testing.expectEqualStrings(
+            "Sign in to quick-gateway",
+            view.choiceLabel(view.choiceAt(3).?),
+        );
+    }
+
+    // Choosing the row opens masked entry that persists per provider.
+    runtime.openCustomApiKeyPickerFromRoot(alloc);
+    try std.testing.expect(runtime.apiKeyEntryActive());
+    _ = try runtime.appendApiKeyByte(alloc, 'k');
+    _ = try runtime.appendApiKeyByte(alloc, 'e');
+    _ = try runtime.appendApiKeyByte(alloc, 'y');
+
+    var entry = custom_providers.Entry{
+        .name = try alloc.dupe(u8, "quick-gateway"),
+        .base_url = &.{},
+        .api_key_env = &.{},
+        .wire = .openai_chat_completions,
+    };
+    defer entry.deinit(alloc);
+
+    switch (runtime.beginApiKeySave(alloc)) {
+        .started => {},
+        else => return error.TestUnexpectedSaveState,
+    }
+    // The save runs on a worker; poll until it lands in the profile store.
+    var stored: ?[]u8 = null;
+    for (0..200) |_| {
+        stored = custom_providers.readStoredApiKey(alloc, &entry) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        };
+        if (stored != null) break;
+        io_mod.sleep(10 * std.time.ns_per_ms);
+    }
+    const key = stored orelse return error.TestUnexpectedMissingStoredKey;
+    defer secret.zeroAndFree(alloc, key);
+    try std.testing.expectEqualStrings("key", key);
+
+    // The result reports a custom save with no credential adoption.
+    var reported = false;
+    while (runtime.takeApiKeySaveResult(alloc)) |result| {
+        switch (result) {
+            .saved_custom => {
+                reported = true;
+                break;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(reported);
+}
+
+test "performApiKeySave stores custom keys without gateway validation" {
+    const alloc = std.testing.allocator;
+    const RecordingStore = struct {
+        var seen: [32]u8 = undefined;
+        var seen_len: usize = 0;
+
+        fn store(_: ?*anyopaque, _: Allocator, value: []const u8) anyerror!void {
+            @memcpy(seen[0..value.len], value);
+            seen_len = value.len;
+        }
+    };
+    const outcome = performApiKeySave(alloc, "tok-123", .{
+        .mode = .custom,
+        .validator = api_key_validator.Provider{
+            .context = null,
+            .validate_fn = struct {
+                fn rejectAll(_: ?*anyopaque, _: Allocator, _: []const u8) api_key_validator.Result {
+                    return .refused;
+                }
+            }.rejectAll,
+        },
+        .store = RecordingStore.store,
+    });
+    try std.testing.expectEqual(ApiKeySaveOutcome.saved_custom, outcome);
+    try std.testing.expectEqualStrings("tok-123", RecordingStore.seen[0..RecordingStore.seen_len]);
 }

@@ -1,6 +1,9 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const model_provider = @import("model_provider.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const secret = @import("../auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -8,6 +11,7 @@ pub const max_name_bytes = 64;
 pub const max_base_url_bytes = 2048;
 pub const max_api_key_env_bytes = 128;
 pub const max_entries = 16;
+const max_stored_key_bytes = 8 * 1024;
 
 /// The admitted wire dialects for user-defined providers. One value today;
 /// the field keeps settings forward-compatible with future transports.
@@ -145,12 +149,130 @@ pub fn validateApiKeyEnv(raw: []const u8) !void {
     }
 }
 
-/// Reads the env var named by the entry and returns an owned token. The env
-/// NAME is safe to log; the value never is.
+/// Reads the env var named by the entry. The env NAME is safe to log; the
+/// value never is.
 pub fn readApiKey(entry: *const Entry) ?[]const u8 {
     const value = io_mod.getenv(entry.api_key_env) orelse return null;
     if (value.len == 0) return null;
     return value;
+}
+
+pub const StoredKeyError = error{
+    OutOfMemory,
+    StoredKeyUnreadable,
+    StoredKeyInsecure,
+    StoredKeyWriteFailed,
+};
+
+/// Reads the key saved for this entry by the interactive login flow, or null
+/// when none was saved. The caller must zero and free a returned secret with
+/// the allocator passed here. Read failures stay distinct from absence so a
+/// locked or unreadable store never silently downgrades to the env var.
+pub fn readStoredApiKey(alloc: Allocator, entry: *const Entry) StoredKeyError!?[]u8 {
+    const home = io_mod.getenv("HOME") orelse {
+        debug_trace.logf("custom_keys", "load failed step=home err=HomeNotSet", .{});
+        return error.StoredKeyUnreadable;
+    };
+    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) catch |err| {
+        debug_trace.logf("custom_keys", "load failed step=open_home err={s}", .{@errorName(err)});
+        return error.StoredKeyUnreadable;
+    };
+    defer home_dir.close(io_mod.getIo());
+
+    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.root_dir_name, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => {
+            debug_trace.logf("custom_keys", "load failed step=open_profile err={s}", .{@errorName(err)});
+            return error.StoredKeyUnreadable;
+        },
+    };
+    defer fx_dir.close(io_mod.getIo());
+
+    var keys_dir = fx_dir.openDir(io_mod.getIo(), profile_paths.custom_keys_dir_name, .{
+        .iterate = true,
+        .follow_symlinks = false,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => {
+            debug_trace.logf("custom_keys", "load failed step=open_dir err={s}", .{@errorName(err)});
+            return error.StoredKeyUnreadable;
+        },
+    };
+    defer keys_dir.close(io_mod.getIo());
+
+    var file = keys_dir.openFile(io_mod.getIo(), entry.name, .{
+        .mode = .read_only,
+        .allow_directory = false,
+        .follow_symlinks = false,
+        .resolve_beneath = true,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => {
+            debug_trace.logf("custom_keys", "load failed step=open_file err={s}", .{@errorName(err)});
+            return error.StoredKeyUnreadable;
+        },
+    };
+    defer file.close(io_mod.getIo());
+
+    const stat = file.stat(io_mod.getIo()) catch {
+        return error.StoredKeyUnreadable;
+    };
+    if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) {
+        debug_trace.logf("custom_keys", "load failed step=permissions err=StoredKeyInsecure", .{});
+        return error.StoredKeyInsecure;
+    }
+
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_stored_key_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StoredKeyUnreadable,
+    };
+    var borrowed = false;
+    defer if (!borrowed) secret.zeroAndFree(alloc, bytes);
+
+    const trimmed = std.mem.trim(u8, bytes, "\r\n");
+    if (trimmed.len == 0) return null;
+    if (trimmed.len == bytes.len) {
+        borrowed = true;
+        return bytes;
+    }
+    return try alloc.dupe(u8, trimmed);
+}
+
+/// Saves the key typed in the login flow for this entry at mode 0600, using
+/// the same verified durable replace as the gateway stored key.
+pub fn writeStoredApiKey(alloc: Allocator, entry: *const Entry, value: []const u8) StoredKeyError!void {
+    if (value.len == 0) return error.StoredKeyWriteFailed;
+    const home = io_mod.getenv("HOME") orelse return error.StoredKeyWriteFailed;
+    var home_dir = io_mod.VerifiedDir{
+        .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) catch
+            return error.StoredKeyWriteFailed,
+    };
+    defer home_dir.close();
+
+    var fx_dir = io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.root_dir_name) catch
+        return error.StoredKeyWriteFailed;
+    defer fx_dir.close();
+
+    var keys_dir = io_mod.openOrCreateVerifiedPrivateDir(&fx_dir, profile_paths.custom_keys_dir_name) catch
+        return error.StoredKeyWriteFailed;
+    defer keys_dir.close();
+
+    io_mod.durableReplaceVerified(alloc, &keys_dir, entry.name, value) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.StoredKeyWriteFailed,
+    };
+}
+
+/// Resolution order for an active custom entry: the key saved through the
+/// login flow wins over the env var named by `apiKeyEnv`. Returns an owned
+/// token the caller must zero and free, or null when no source has one.
+pub fn resolveApiKey(alloc: Allocator, entry: *const Entry) StoredKeyError!?[]u8 {
+    if (try readStoredApiKey(alloc, entry)) |stored| return stored;
+    const from_env = readApiKey(entry) orelse return null;
+    return try alloc.dupe(u8, from_env);
 }
 
 /// Allocation-free structural check used by the settings store's write
@@ -223,6 +345,56 @@ fn parseEntriesGuarded(alloc: Allocator, value: std.json.Value) !Entries {
     return entries;
 }
 
+const EnvEntry = struct { key: []const u8, value: []const u8 };
+
+var stable_test_environ: ?*std.process.Environ.Map = null;
+
+fn stableEmptyTestEnviron() !*const std.process.Environ.Map {
+    if (stable_test_environ) |map| return map;
+
+    // The map outlives individual tests, so it avoids the leak-detected
+    // testing allocator.
+    const alloc = std.heap.page_allocator;
+    const map = try alloc.create(std.process.Environ.Map);
+    map.* = std.process.Environ.Map.init(alloc);
+    stable_test_environ = map;
+    return map;
+}
+
+const TestEnv = struct {
+    alloc: Allocator,
+    map: std.process.Environ.Map,
+
+    fn install(alloc: Allocator, entries: []const EnvEntry) !*TestEnv {
+        _ = try stableEmptyTestEnviron();
+
+        const self = try alloc.create(TestEnv);
+        errdefer alloc.destroy(self);
+
+        self.* = .{
+            .alloc = alloc,
+            .map = std.process.Environ.Map.init(alloc),
+        };
+        errdefer self.map.deinit();
+
+        for (entries) |entry| {
+            try self.map.put(entry.key, entry.value);
+        }
+
+        io_mod.setEnvironMap(&self.map);
+        return self;
+    }
+
+    fn deinit(self: *TestEnv) void {
+        if (stable_test_environ) |map| {
+            io_mod.setEnvironMap(map);
+        }
+        self.map.deinit();
+        const alloc = self.alloc;
+        alloc.destroy(self);
+    }
+};
+
 test "loopback http and remote https base urls are admitted" {
     try validateBaseUrl("http://127.0.0.1:43123/v1");
     try validateBaseUrl("http://localhost:8080");
@@ -230,4 +402,76 @@ test "loopback http and remote https base urls are admitted" {
     try validateBaseUrl("https://opencode.ai/zen/go/v1");
     try std.testing.expectError(error.InsecureCustomProviderBaseUrl, validateBaseUrl("http://[fe80::1]/v1"));
     try std.testing.expectError(error.InvalidCustomProviderBaseUrl, validateBaseUrl("not a url"));
+}
+
+test "stored key round-trips at mode 0600 and resolution prefers it over env" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    var env = try TestEnv.install(std.testing.allocator, &.{
+        .{ .key = "HOME", .value = home },
+        .{ .key = "CP_TEST_KEY", .value = "from-env" },
+    });
+    defer env.deinit();
+
+    const entry = Entry{
+        .name = try std.testing.allocator.dupe(u8, "roundtrip"),
+        .base_url = try std.testing.allocator.dupe(u8, "http://127.0.0.1:9/v1"),
+        .api_key_env = try std.testing.allocator.dupe(u8, "CP_TEST_KEY"),
+        .wire = .openai_chat_completions,
+    };
+    defer {
+        var mutable = entry;
+        mutable.deinit(std.testing.allocator);
+    }
+
+    // No stored key yet: resolution falls through to the env var.
+    {
+        const resolved = (try resolveApiKey(std.testing.allocator, &entry)) orelse
+            return error.TestUnexpectedMissingApiKey;
+        defer secret.zeroAndFree(std.testing.allocator, resolved);
+        try std.testing.expectEqualStrings("from-env", resolved);
+    }
+
+    try writeStoredApiKey(std.testing.allocator, &entry, "from-store\n");
+
+    const stat = try tmp.dir.statFile(std.testing.io, ".fx/custom-keys/roundtrip", .{});
+    try std.testing.expect(stat.permissions.toMode() & 0o777 == 0o600);
+
+    // Stored key wins over the env var once saved.
+    const resolved = (try resolveApiKey(std.testing.allocator, &entry)) orelse
+        return error.TestUnexpectedMissingApiKey;
+    defer secret.zeroAndFree(std.testing.allocator, resolved);
+    try std.testing.expectEqualStrings("from-store", resolved);
+}
+
+test "stored key refusal stays distinguishable from absence" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(home);
+    var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home }});
+    defer env.deinit();
+
+    const entry = Entry{
+        .name = try std.testing.allocator.dupe(u8, "perms"),
+        .base_url = try std.testing.allocator.dupe(u8, "https://x.test"),
+        .api_key_env = try std.testing.allocator.dupe(u8, "CP_UNUSED"),
+        .wire = .openai_chat_completions,
+    };
+    defer {
+        var mutable = entry;
+        mutable.deinit(std.testing.allocator);
+    }
+    try writeStoredApiKey(std.testing.allocator, &entry, "secret");
+    for ([_]std.posix.mode_t{ 0o640, 0o644 }) |mode| {
+        var file = try tmp.dir.openFile(std.testing.io, ".fx/custom-keys/perms", .{ .mode = .read_write });
+        try file.setPermissions(std.testing.io, std.Io.File.Permissions.fromMode(mode));
+        file.close(std.testing.io);
+        try std.testing.expectError(
+            error.StoredKeyInsecure,
+            readStoredApiKey(std.testing.allocator, &entry),
+        );
+    }
 }

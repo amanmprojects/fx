@@ -12,6 +12,8 @@ const chatgpt_oauth = @import("../auth/chatgpt_oauth.zig");
 const grok_oauth = @import("../auth/grok_oauth.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const model_provider = @import("../config/model_provider.zig");
+const custom_providers = @import("../config/custom_providers.zig");
+const secret = @import("../auth/secret.zig");
 const model_catalog = @import("../gateway/model_catalog.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const types = @import("../shared/types.zig");
@@ -71,6 +73,35 @@ fn selectCatalogModel(
 
 pub fn Runtime(comptime App: type) type {
     return struct {
+        const custom_missing_key_message =
+            "No API key is available for this provider. Paste one below, or set the " ++
+            "configured environment variable and try again.";
+
+        /// Mirrors the active provider selection into the auth picker so the
+        /// custom-provider sign-in row appears only while a custom entry is active.
+        pub fn syncCustomProviderEntry(app: *App) void {
+            const name: []const u8 = if (provider_runtime.provider(app) == .custom)
+                provider_runtime.customName(app) orelse &.{}
+            else
+                &.{};
+            app.auth.setCustomProviderEntry(name);
+        }
+
+        /// True when neither the saved login key nor the configured env var can
+        /// authorize the active custom entry.
+        fn customEntryMissingKey(app: *App) bool {
+            const name = provider_runtime.customName(app) orelse return true;
+            var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch
+                return false;
+            defer settings.deinit(app.alloc);
+            const entry = custom_providers.find(settings.custom_providers.items, name) orelse return true;
+            const resolved = custom_providers.resolveApiKey(app.alloc, entry) catch return false;
+            if (resolved) |token| {
+                secret.zeroAndFree(app.alloc, token);
+                return false;
+            }
+            return true;
+        }
         fn ensurePromptCredential(app: *App) !bool {
             if (comptime provider_runtime.supported(App) and
                 @hasDecl(@TypeOf(app.auth), "selectForProvider"))
@@ -109,7 +140,22 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
             }
-            if (provider_runtime.provider(app) == .custom) return true;
+            if (provider_runtime.provider(app) == .custom) {
+                if (customEntryMissingKey(app)) {
+                    syncCustomProviderEntry(app);
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .warning,
+                        .body = custom_missing_key_message,
+                    }, true);
+                    if (!app.auth.pickerView().active) {
+                        app.auth.openCustomApiKeyPickerFromRoot(app.alloc);
+                    }
+                    app.shell.render_requests.request(.footer);
+                    return false;
+                }
+                return true;
+            }
             if (app.auth.credentialSource() != null) return true;
 
             const auth_view = app.auth.view();
@@ -140,6 +186,7 @@ pub fn Runtime(comptime App: type) type {
                 try beginSignIn(app, false);
                 return;
             }
+            syncCustomProviderEntry(app);
             try app.auth.refreshSourceInventory(app.alloc);
             app.auth.openPicker(app.alloc);
             app.shell.render_requests.request(.footer);
@@ -268,6 +315,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             try app.auth.refreshSourceInventory(app.alloc);
+            syncCustomProviderEntry(app);
             app.auth.openPicker(app.alloc);
             app.shell.render_requests.request(.footer);
         }
@@ -323,6 +371,10 @@ pub fn Runtime(comptime App: type) type {
                     .login => try beginSignIn(app, true),
                     .chatgpt_login => try beginChatGptSignIn(app),
                     .grok_login => try beginGrokSignIn(app),
+                    .custom_login => {
+                        app.auth.openCustomApiKeyPickerFromRoot(app.alloc);
+                        app.shell.render_requests.request(.footer);
+                    },
                     .setup => {
                         if (comptime !runtime_profile.allows(App, .native_auth)) {
                             try app.writeDomainNotice(.{
@@ -515,6 +567,23 @@ pub fn Runtime(comptime App: type) type {
         fn applyApiKeySaveResult(app: *App, result: auth_runtime.ApiKeySaveResult) !void {
             switch (result) {
                 .empty => return,
+                .saved_custom => {
+                    const name = app.auth.pickerView().custom_provider_name;
+                    const body = if (name.len > 0)
+                        try std.fmt.allocPrint(
+                            app.alloc,
+                            "Saved the {s} API key. It will be used on the next request.",
+                            .{name},
+                        )
+                    else
+                        try app.alloc.dupe(u8, "Saved the API key. It will be used on the next request.");
+                    defer app.alloc.free(body);
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .neutral,
+                        .body = body,
+                    }, true);
+                },
                 .saved => |changed| {
                     applyCredentialChange(app, changed);
                     rememberCredentialSource(app, .stored_key);
@@ -1484,9 +1553,21 @@ const TestAuth = struct {
     selected_team_adopted: bool = false,
     sign_in_url: ?[]const u8 = null,
     picker_pop_count: usize = 0,
+    custom_provider_name: []const u8 = &.{},
 
     fn credentialSource(self: *const TestAuth) ?credentials.Source {
         return self.active_source;
+    }
+
+    fn pickerView(self: *const TestAuth) auth_runtime.PickerView {
+        return .{
+            .active = false,
+            .available_sources = .empty,
+            .selected_choice = null,
+            .active_source = self.active_source,
+            .include_skip = false,
+            .custom_provider_name = self.custom_provider_name,
+        };
     }
 
     fn selectSource(self: *TestAuth, _: std.mem.Allocator, source: credentials.Source) !?bool {

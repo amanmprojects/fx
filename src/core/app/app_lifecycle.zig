@@ -409,9 +409,19 @@ fn loadStartupStateFromOwnedWorkspace(
         if (settings.custom_provider_name) |name| {
             state.custom_provider_name = try alloc.dupe(u8, name);
             // Install the endpoint-aware catalog context for this entry so
-            // /model discovery and capability lookups hit the right host.
+            // /model discovery and capability lookups hit the right host. The
+            // saved login key rides along so stored-only setups still resolve.
             if (custom_providers.find(settings.custom_providers.items, name)) |entry| {
-                openai_compatible_models.installCatalogContext(entry.base_url, entry.api_key_env);
+                const saved_key = custom_providers.readStoredApiKey(alloc, entry) catch null;
+                defer if (saved_key) |key| {
+                    @memset(key, 0);
+                    alloc.free(key);
+                };
+                openai_compatible_models.installCatalogContext(
+                    entry.base_url,
+                    entry.api_key_env,
+                    saved_key,
+                );
             }
         }
     } else {

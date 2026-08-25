@@ -110,6 +110,10 @@ pub const CatalogContext = struct {
     base_url_len: usize = 0,
     api_key_env_buf: [max_api_key_env_name_bytes]u8 = undefined,
     api_key_env_len: usize = 0,
+    /// Key saved through the login flow for the active entry; consulted
+    /// before the env var so a stored-only setup can still list models.
+    api_key_buf: [max_installed_api_key_bytes]u8 = undefined,
+    api_key_len: usize = 0,
 
     fn baseUrl(self: *const CatalogContext) []const u8 {
         return self.base_url_buf[0..self.base_url_len];
@@ -118,19 +122,36 @@ pub const CatalogContext = struct {
     fn apiKeyEnv(self: *const CatalogContext) []const u8 {
         return self.api_key_env_buf[0..self.api_key_env_len];
     }
+
+    fn apiKey(self: *const CatalogContext) ?[]const u8 {
+        if (self.api_key_len > 0) return self.api_key_buf[0..self.api_key_len];
+        return null;
+    }
 };
 
 const max_base_url_bytes = 2048;
 const max_api_key_env_name_bytes = 128;
+const max_installed_api_key_bytes = 512;
 
 var installed_catalog_context = CatalogContext{};
 
-pub fn installCatalogContext(base_url: []const u8, api_key_env: []const u8) void {
-    if (base_url.len > max_base_url_bytes or api_key_env.len > max_api_key_env_name_bytes) return;
+pub fn installCatalogContext(
+    base_url: []const u8,
+    api_key_env: []const u8,
+    api_key: ?[]const u8,
+) void {
+    const key_len = if (api_key) |value| value.len else 0;
+    if (base_url.len > max_base_url_bytes or api_key_env.len > max_api_key_env_name_bytes or
+        key_len > max_installed_api_key_bytes) return;
     @memcpy(installed_catalog_context.base_url_buf[0..base_url.len], base_url);
     installed_catalog_context.base_url_len = base_url.len;
     @memcpy(installed_catalog_context.api_key_env_buf[0..api_key_env.len], api_key_env);
     installed_catalog_context.api_key_env_len = api_key_env.len;
+    installed_catalog_context.api_key_len = key_len;
+    if (key_len > 0) {
+        @memset(&installed_catalog_context.api_key_buf, 0);
+        @memcpy(installed_catalog_context.api_key_buf[0..key_len], api_key.?);
+    }
 }
 
 pub fn clearCatalogContext() void {
@@ -148,7 +169,10 @@ fn catalogFetch(
     if (installed_catalog_context.base_url_len == 0) {
         return .{ .failure = .{ .category = .transport } };
     }
-    const credential = io_mod.getenv(installed_catalog_context.apiKeyEnv());
+    // The saved login key wins over the env var, matching request-time
+    // resolution in custom_providers.resolveApiKey.
+    const credential = installed_catalog_context.apiKey() orelse
+        io_mod.getenv(installed_catalog_context.apiKeyEnv());
     var entries = fetchModelEntries(
         alloc,
         installed_catalog_context.baseUrl(),

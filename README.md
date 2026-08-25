@@ -71,7 +71,9 @@ fx can talk to any endpoint that serves the OpenAI chat-completions wire format.
 }
 ```
 
-`baseUrl` must be https, or plain http on loopback only. The bearer key is read from the environment variable named by `apiKeyEnv`; it is never stored in settings. `provider` accepts either a built-in class (`gateway`, `codex`, `grok`) or the name of a configured entry. Set `custom_model` to any model id the endpoint serves; `/model` also lists models discovered from the endpoint's `/models`. Streaming responses, tool calls, and usage accounting follow the standard chat-completions chunk shape.
+`baseUrl` must be https, or plain http on loopback only. The bearer key resolves from two sources, in order: the key saved through the interactive login flow, then the environment variable named by `apiKeyEnv`. `provider` accepts either a built-in class (`gateway`, `codex`, `grok`) or the name of a configured entry. Set `custom_model` to any model id the endpoint serves; `/model` also lists models discovered from the endpoint's `/models`. Streaming responses, tool calls, and usage accounting follow the standard chat-completions chunk shape.
+
+To sign in without an environment variable, run `fx login` (or submit any prompt with no key available) and pick **Sign in to `<name>`**. Paste the key once and fx stores it at `~/.fx/custom-keys/<name>` with owner-only permissions; it is never written to settings. Deleting that file removes the saved credential and falls back to the env var.
 
 To use an AI Gateway API key instead:
 

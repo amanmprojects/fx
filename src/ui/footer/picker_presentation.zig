@@ -70,7 +70,7 @@ pub noinline fn composeAuthPickerRow(
         return composeSignInPickerRow(alloc, view.sign_in, view.sign_in_source, row_index, width);
     }
     if (view.stage == .api_key) {
-        return composeApiKeyPickerRow(alloc, view.api_key_mask_count, row_index, width);
+        return composeApiKeyPickerRow(alloc, view, row_index, width);
     }
     if (view.stage == .root and view.include_skip) {
         return composeOnboardingPickerRow(alloc, view, row_index, row_count, width);
@@ -306,7 +306,7 @@ fn composeSignInPickerRow(
 
 fn composeApiKeyPickerRow(
     alloc: Allocator,
-    mask_count: usize,
+    view: auth_runtime.PickerView,
     row_index: u16,
     width: u16,
 ) !std.ArrayList(u8) {
@@ -314,30 +314,53 @@ fn composeApiKeyPickerRow(
     errdefer row.deinit(alloc);
     if (width == 0) return row;
 
+    const custom_entry = view.api_key_custom_entry and view.custom_provider_name.len > 0;
     try row.appendSlice(alloc, if (row_index == 1)
         ui_render.selected_completion_style
     else
         ui_render.dim_style);
     switch (row_index) {
-        0 => try row_text.appendClipped(alloc, &row, "   Paste your AI Gateway API key", width),
+        0 => {
+            if (custom_entry) {
+                var header_buf: [160]u8 = undefined;
+                const header = std.fmt.bufPrint(
+                    &header_buf,
+                    "   Paste your {s} API key",
+                    .{view.custom_provider_name},
+                ) catch "   Paste the provider API key";
+                try row_text.appendClipped(alloc, &row, header, width);
+            } else {
+                try row_text.appendClipped(alloc, &row, "   Paste your AI Gateway API key", width);
+            }
+        },
         1 => {
             try row_text.appendClipped(alloc, &row, "   ┃ ", width);
-            if (mask_count == 0) {
+            if (view.api_key_mask_count == 0) {
                 try row.appendSlice(alloc, ui_render.dim_style);
                 try row_text.appendClipped(alloc, &row, "Paste or type a key", width -| 5);
             } else {
-                for (0..@min(mask_count, width -| 5)) |_| try row.appendSlice(alloc, "•");
+                for (0..@min(view.api_key_mask_count, width -| 5)) |_| try row.appendSlice(alloc, "•");
             }
         },
         2 => try row_text.appendClipped(alloc, &row, "   Enter saves · Esc cancels", width),
         3 => {
-            var label_buf: [128]u8 = undefined;
-            const label = std.fmt.bufPrint(
-                &label_buf,
-                "   Saves to {s}",
-                .{credentials.stored_key_backend_label},
-            ) catch "   Saves to configured credential store";
-            try row_text.appendClipped(alloc, &row, label, width);
+            if (custom_entry) {
+                var label_buf: [160]u8 = undefined;
+                const label = std.fmt.bufPrint(
+                    &label_buf,
+                    "   Saves to ~/.fx/custom-keys/{s}",
+                    .{view.custom_provider_name},
+                ) catch "   Saves to your fx profile";
+                try row_text.appendClipped(alloc, &row, label, width);
+            } else {
+                var label_buf: [128]u8 = undefined;
+                const label = std.fmt.bufPrint(
+                    &label_buf,
+                    "   Saves to {s}",
+                    .{credentials.stored_key_backend_label},
+                ) catch "   Saves to configured credential store";
+                try row_text.appendClipped(alloc, &row, label, width);
+            }
         },
         else => {},
     }
