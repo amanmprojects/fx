@@ -41,6 +41,7 @@ const max_api_key_mask_glyphs: usize = 32;
 const max_team_query_bytes: usize = 256;
 const max_custom_provider_name_bytes: usize = 64;
 const max_custom_login_label_bytes: usize = 96;
+const max_base_url_entry_bytes: usize = 2048;
 
 fn sourceLabelOrMissing(source: ?credentials.Source) []const u8 {
     return credentials.sourceLabel(source orelse return "missing");
@@ -171,6 +172,9 @@ pub const PickerStage = enum {
     provider,
     sign_in,
     api_key,
+    /// Base URL entry for the OpenAI-compatible sign-in flow; advances to
+    /// the api_key stage once accepted.
+    base_url,
     change_team,
     switch_credential,
 };
@@ -410,13 +414,15 @@ pub const PickerView = struct {
     /// Pre-rendered "Sign in to <name>" label for the `.custom_login` row.
     custom_login_label: []const u8 = &.{},
     api_key_custom_entry: bool = false,
+    /// Live text of the base_url entry stage; empty elsewhere.
+    base_url_text: []const u8 = &.{},
 
     pub fn activeSourceLabel(self: PickerView) []const u8 {
         return sourceLabelOrMissing(self.active_source);
     }
 
     pub fn choiceCount(self: PickerView) usize {
-        const custom_row: usize = if (self.custom_provider_name.len > 0) 1 else 0;
+        const custom_row: usize = if (comptime host_target.is_wasm) 0 else 1;
         return switch (self.stage) {
             .root => if (self.include_skip)
                 if (comptime host_target.is_wasm) 2 else 4 + custom_row
@@ -425,7 +431,7 @@ pub const PickerView = struct {
             else
                 7 + custom_row,
             .provider => if (comptime host_target.is_wasm) 2 else 3,
-            .sign_in, .api_key => 0,
+            .sign_in, .api_key, .base_url => 0,
             .change_team => blk: {
                 var count: usize = 0;
                 for (self.teams) |team| {
@@ -450,11 +456,8 @@ pub const PickerView = struct {
                     0 => .{ .action = .login },
                     1 => .{ .action = .chatgpt_login },
                     2 => .{ .action = .grok_login },
-                    3 => if (self.custom_provider_name.len > 0)
-                        .{ .action = .custom_login }
-                    else
-                        .{ .action = .setup },
-                    4 => if (self.custom_provider_name.len > 0) .{ .action = .setup } else null,
+                    3 => .{ .action = .custom_login },
+                    4 => .{ .action = .setup },
                     else => null,
                 }
             else if (comptime host_target.is_wasm)
@@ -469,23 +472,11 @@ pub const PickerView = struct {
                 0 => .{ .action = .login },
                 1 => .{ .action = .chatgpt_login },
                 2 => .{ .action = .grok_login },
-                3 => if (self.custom_provider_name.len > 0)
-                    .{ .action = .custom_login }
-                else
-                    .{ .action = .setup },
-                4 => if (self.custom_provider_name.len > 0)
-                    .{ .action = .setup }
-                else
-                    .{ .action = .switch_provider },
-                5 => if (self.custom_provider_name.len > 0)
-                    .{ .action = .switch_provider }
-                else
-                    .{ .action = .change_team },
-                6 => if (self.custom_provider_name.len > 0)
-                    .{ .action = .change_team }
-                else
-                    .{ .action = .switch_credential },
-                7 => if (self.custom_provider_name.len > 0) .{ .action = .switch_credential } else null,
+                3 => .{ .action = .custom_login },
+                4 => .{ .action = .setup },
+                5 => .{ .action = .switch_provider },
+                6 => .{ .action = .change_team },
+                7 => .{ .action = .switch_credential },
                 else => null,
             },
             .provider => switch (index) {
@@ -494,7 +485,7 @@ pub const PickerView = struct {
                 2 => if (comptime host_target.is_wasm) null else .{ .provider = .grok },
                 else => null,
             },
-            .sign_in, .api_key => null,
+            .sign_in, .api_key, .base_url => null,
             .change_team => blk: {
                 var visible_index: usize = 0;
                 for (self.teams, 0..) |team, team_index| {
@@ -536,10 +527,7 @@ pub const PickerView = struct {
                 .chatgpt_login => "Sign in with Codex",
                 .grok_login => "Sign in with Grok",
                 .setup => if (self.include_skip) "Add an API key" else "API key",
-                .custom_login => if (self.custom_login_label.len > 0)
-                    self.custom_login_label
-                else
-                    "Sign in to custom provider",
+                .custom_login => "OpenAI-compatible provider (chat completions)",
                 .change_team => "Change team",
                 .switch_credential => "Switch credential",
                 .switch_provider => "Switch provider",
@@ -557,7 +545,7 @@ pub const PickerView = struct {
                 .login => if (self.fx_login_session_available) "connected" else "",
                 .chatgpt_login => if (self.available_sources.contains(.chatgpt_subscription)) "connected" else "",
                 .grok_login => if (self.available_sources.contains(.grok_subscription)) "connected" else "",
-                .custom_login => if (self.api_key_custom_entry) "" else "enter and save a key",
+                .custom_login => "bring your own endpoint",
                 .setup, .switch_credential, .switch_provider => "",
                 .automatic => "use normal precedence",
                 .change_team => if (self.fx_login_session_available) "choose a team" else "sign in first",
@@ -821,6 +809,9 @@ pub const Runtime = struct {
     api_key_input: std.ArrayList(u8) = .empty,
     api_key_returns_to_root: bool = false,
     api_key_custom_entry: bool = false,
+    base_url_input: std.ArrayList(u8) = .empty,
+    pending_base_url_buf: [max_base_url_entry_bytes]u8 = undefined,
+    pending_base_url_len: usize = 0,
     api_key_save: ApiKeySaveRuntime = .{},
     custom_provider_name_buf: [max_custom_provider_name_bytes]u8 = undefined,
     custom_provider_name_len: usize = 0,
@@ -843,6 +834,7 @@ pub const Runtime = struct {
         self.api_key_save.deinit(alloc);
         self.sign_in_flow.deinit(alloc);
         self.exitApiKeyStage(alloc, .runtime_deinit);
+        self.exitBaseUrlStage(alloc);
         self.clearTeamSelection(alloc);
         self.team_query.deinit(alloc);
         if (self.selected_credential) |*credential| credential.deinit(alloc);
@@ -1039,6 +1031,7 @@ pub const Runtime = struct {
             .custom_provider_name = self.customProviderName(),
             .custom_login_label = self.customLoginLabel(),
             .api_key_custom_entry = self.api_key_custom_entry,
+            .base_url_text = if (self.baseUrlEntryActive()) self.base_url_input.items else &.{},
         };
     }
 
@@ -1172,11 +1165,84 @@ pub const Runtime = struct {
         return self.custom_login_label_buf[0..self.custom_login_label_len];
     }
 
-    /// Opens masked key entry that persists to the per-provider profile store
-    /// instead of the AI Gateway credential.
-    pub fn openCustomApiKeyPickerFromRoot(self: *Self, alloc: Allocator) void {
-        self.openApiKeyPickerWithParent(alloc, true);
+    /// Opens base URL entry for the OpenAI-compatible sign-in flow. The
+    /// input starts from `prefill_url` (the active entry's URL, or a default)
+    /// so accepting it is one Enter press.
+    pub fn openCustomProviderPicker(self: *Self, alloc: Allocator, prefill_url: []const u8) void {
+        self.exitSignInStage(alloc);
+        self.exitApiKeyStage(alloc, .screen_replacement);
+        self.exitBaseUrlStage(alloc);
+        self.clearTeamSelection(alloc);
+        const copied = @min(prefill_url.len, max_base_url_entry_bytes);
+        if (copied > 0) {
+            self.base_url_input.ensureTotalCapacityPrecise(alloc, max_base_url_entry_bytes) catch
+                return;
+            self.base_url_input.appendSliceAssumeCapacity(prefill_url[0..copied]);
+        }
+        self.picker_active = true;
+        self.picker_stage = .base_url;
+        self.picker_selection = null;
+    }
+
+    pub fn baseUrlEntryActive(self: *const Self) bool {
+        return self.picker_active and self.picker_stage == .base_url;
+    }
+
+    pub fn appendBaseUrlByte(self: *Self, alloc: Allocator, byte: u8) !bool {
+        if (!self.baseUrlEntryActive()) return false;
+        if (self.base_url_input.items.len >= max_base_url_entry_bytes) return true;
+        if (byte < 0x20 or byte == 0x7f) return true;
+        try self.base_url_input.ensureTotalCapacityPrecise(alloc, max_base_url_entry_bytes);
+        self.base_url_input.appendAssumeCapacity(byte);
+        return true;
+    }
+
+    pub fn deleteBaseUrlByte(self: *Self) bool {
+        if (!self.baseUrlEntryActive()) return false;
+        if (self.base_url_input.items.len > 0) _ = self.base_url_input.pop();
+        return true;
+    }
+
+    pub fn baseUrlInput(self: *const Self) []const u8 {
+        return self.base_url_input.items;
+    }
+
+    /// Validates and stashes the entered URL, then advances to masked key
+    /// entry. Returns false when the URL was rejected so the caller can keep
+    /// the stage open and surface why.
+    pub fn acceptBaseUrl(self: *Self, alloc: Allocator) !bool {
+        if (!self.baseUrlEntryActive()) return false;
+        var scratch: [max_base_url_entry_bytes]u8 = undefined;
+        const url = std.fmt.bufPrint(&scratch, "{s}", .{self.baseUrlInput()}) catch return false;
+        custom_providers.validateBaseUrl(url) catch |err| return err;
+        @memcpy(self.pending_base_url_buf[0..url.len], url);
+        self.pending_base_url_len = url.len;
+        self.exitBaseUrlStage(alloc);
+        self.picker_active = true;
+        self.picker_stage = .api_key;
+        self.picker_selection = null;
+        self.api_key_returns_to_root = true;
         self.api_key_custom_entry = true;
+        return true;
+    }
+
+    /// The URL accepted at the base_url stage and waiting to be persisted
+    /// with the key; empty when the current save is key-only.
+    pub fn pendingBaseUrl(self: *const Self) []const u8 {
+        return self.pending_base_url_buf[0..self.pending_base_url_len];
+    }
+
+    pub fn clearPendingBaseUrl(self: *Self) void {
+        self.pending_base_url_len = 0;
+    }
+
+    fn exitBaseUrlStage(self: *Self, alloc: Allocator) void {
+        if (self.base_url_input.capacity > 0) {
+            const allocated = self.base_url_input.allocatedSlice();
+            secret.zeroAndFree(alloc, allocated);
+            self.base_url_input = .empty;
+        }
+        self.picker_stage = .root;
     }
 
     pub fn openSignInPicker(self: *Self, alloc: Allocator) !bool {
@@ -1370,11 +1436,19 @@ pub const Runtime = struct {
             }
         }
 
+        if (stage == .base_url) {
+            self.exitBaseUrlStage(alloc);
+            self.picker_active = false;
+            self.picker_selection = null;
+            return true;
+        }
+
         self.clearTeamSelection(alloc);
         self.picker_stage = .root;
         self.picker_selection = .{ .action = switch (stage) {
             .root => unreachable,
             .provider => unreachable,
+            .base_url => unreachable,
             .sign_in => if (self.sign_in_source == .chatgpt_subscription)
                 .chatgpt_login
             else if (self.sign_in_source == .grok_subscription)
@@ -1391,6 +1465,7 @@ pub const Runtime = struct {
     pub fn closePicker(self: *Self, alloc: Allocator) void {
         self.exitSignInStage(alloc);
         self.exitApiKeyStage(alloc, .screen_replacement);
+        self.exitBaseUrlStage(alloc);
         self.clearTeamSelection(alloc);
         self.picker_active = false;
         self.picker_stage = .root;
@@ -1404,7 +1479,7 @@ pub const Runtime = struct {
         if (!self.pickerView().choiceEnabled(selected)) return null;
 
         switch (self.picker_stage) {
-            .sign_in, .api_key => unreachable,
+            .sign_in, .api_key, .base_url => unreachable,
             .provider => switch (selected) {
                 .provider => self.closePicker(alloc),
                 .source, .action, .team => unreachable,
@@ -2429,9 +2504,9 @@ test "auth picker root starts on sign in and keeps sources in the switch stage" 
     const picker = runtime.pickerView();
     try std.testing.expect(picker.active);
     try std.testing.expect((Choice{ .action = .login }).eql(picker.selected_choice.?));
-    try std.testing.expectEqual(@as(usize, 7), picker.choiceCount());
-    try std.testing.expectEqualStrings("Switch provider", picker.choiceLabel(picker.choiceAt(4).?));
-    try std.testing.expect(picker.choiceAt(7) == null);
+    try std.testing.expectEqual(@as(usize, 8), picker.choiceCount());
+    try std.testing.expectEqualStrings("Switch provider", picker.choiceLabel(picker.choiceAt(5).?));
+    try std.testing.expect(picker.choiceAt(8) == null);
 }
 
 test "credential switcher excludes provider-routed subscription sessions" {
@@ -2448,7 +2523,7 @@ test "credential switcher excludes provider-routed subscription sessions" {
     try std.testing.expect((Choice{ .action = .automatic }).eql(picker.choiceAt(1).?));
 }
 
-test "auth picker navigation wraps across the seven hub actions" {
+test "auth picker navigation wraps across the eight hub actions" {
     const alloc = std.testing.allocator;
     var runtime: Runtime = .{};
     runtime.source_inventory = SourceSet.initMany(&.{ .ai_gateway_api_key, .fx_login });
@@ -2458,6 +2533,11 @@ test "auth picker navigation wraps across the seven hub actions" {
     try std.testing.expect((Choice{ .action = .chatgpt_login }).eql(runtime.pickerView().selected_choice.?));
     try std.testing.expect(runtime.movePicker(1));
     try std.testing.expect((Choice{ .action = .grok_login }).eql(runtime.pickerView().selected_choice.?));
+    try std.testing.expect(runtime.movePicker(1));
+    try std.testing.expectEqualStrings(
+        "OpenAI-compatible provider (chat completions)",
+        runtime.pickerView().choiceLabel(runtime.pickerView().selected_choice.?),
+    );
     try std.testing.expect(runtime.movePicker(1));
     try std.testing.expect((Choice{ .action = .setup }).eql(runtime.pickerView().selected_choice.?));
     try std.testing.expect(runtime.movePicker(1));
@@ -2493,7 +2573,7 @@ test "auth picker without credentials exposes acquisition actions" {
     try std.testing.expect(picker.active_source == null);
     try std.testing.expect((Choice{ .action = .login }).eql(picker.selected_choice.?));
     try std.testing.expectEqual(@as(usize, 0), picker.available_sources.count());
-    try std.testing.expectEqual(@as(usize, 7), picker.choiceCount());
+    try std.testing.expectEqual(@as(usize, 8), picker.choiceCount());
     try std.testing.expect(!picker.choiceEnabled(.{ .action = .change_team }));
     try std.testing.expectEqualStrings("missing", picker.activeSourceLabel());
 }
@@ -2505,13 +2585,14 @@ test "auth onboarding picker exposes the setup paths" {
 
     const picker = runtime.pickerView();
     try std.testing.expect(picker.include_skip);
-    try std.testing.expectEqual(@as(usize, 4), picker.choiceCount());
+    try std.testing.expectEqual(@as(usize, 5), picker.choiceCount());
     try std.testing.expect((Choice{ .action = .login }).eql(picker.choiceAt(0).?));
     try std.testing.expect((Choice{ .action = .chatgpt_login }).eql(picker.choiceAt(1).?));
     try std.testing.expect((Choice{ .action = .grok_login }).eql(picker.choiceAt(2).?));
-    try std.testing.expect((Choice{ .action = .setup }).eql(picker.choiceAt(3).?));
-    try std.testing.expectEqualStrings("Add an API key", picker.choiceLabel(picker.choiceAt(3).?));
-    try std.testing.expect(picker.choiceAt(4) == null);
+    try std.testing.expect((Choice{ .action = .custom_login }).eql(picker.choiceAt(3).?));
+    try std.testing.expect((Choice{ .action = .setup }).eql(picker.choiceAt(4).?));
+    try std.testing.expectEqualStrings("Add an API key", picker.choiceLabel(picker.choiceAt(4).?));
+    try std.testing.expect(picker.choiceAt(5) == null);
 }
 
 test "clearing a remembered choice re-resolves even when no login was active" {
@@ -3001,7 +3082,7 @@ test "api key stage zeroes its allocation on every exit path" {
     }
 }
 
-test "custom provider entry adds a sign-in row and routes saves to the profile store" {
+test "openai-compatible flow accepts a base url and saves the key per provider" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -3019,30 +3100,38 @@ test "custom provider entry adds a sign-in row and routes saves to the profile s
     defer runtime.deinit(alloc);
     runtime.openPicker(alloc);
 
-    // No active custom entry: the root picker keeps its built-in rows.
-    const plain_view = runtime.pickerView();
-    if (comptime !host_target.is_wasm) {
-        try std.testing.expectEqual(@as(usize, 7), plain_view.choiceCount());
-        try std.testing.expect((Choice{ .action = .setup }).eql(plain_view.choiceAt(3).?));
-    }
-
-    runtime.setCustomProviderEntry("quick-gateway");
+    // The OpenAI-compatible row is always present on native builds.
     const view = runtime.pickerView();
     if (comptime !host_target.is_wasm) {
         try std.testing.expectEqual(@as(usize, 8), view.choiceCount());
         try std.testing.expect((Choice{ .action = .custom_login }).eql(view.choiceAt(3).?));
         try std.testing.expectEqualStrings(
-            "Sign in to quick-gateway",
+            "OpenAI-compatible provider (chat completions)",
             view.choiceLabel(view.choiceAt(3).?),
         );
     }
 
-    // Choosing the row opens masked entry that persists per provider.
-    runtime.openCustomApiKeyPickerFromRoot(alloc);
+    // Choosing the row opens base URL entry prefilled with a default.
+    runtime.openCustomProviderPicker(alloc, "http://127.0.0.1:4000/v1");
+    try std.testing.expect(runtime.baseUrlEntryActive());
+    try std.testing.expectEqualStrings("http://127.0.0.1:4000/v1", runtime.baseUrlInput());
+
+    // Editing then accepting the URL advances to masked key entry.
+    _ = try runtime.appendBaseUrlByte(alloc, '/');
+    _ = runtime.deleteBaseUrlByte();
+    try std.testing.expect(try runtime.acceptBaseUrl(alloc));
+    try std.testing.expect(!runtime.baseUrlEntryActive());
     try std.testing.expect(runtime.apiKeyEntryActive());
+    try std.testing.expectEqualStrings(
+        "http://127.0.0.1:4000/v1",
+        runtime.pendingBaseUrl(),
+    );
     _ = try runtime.appendApiKeyByte(alloc, 'k');
     _ = try runtime.appendApiKeyByte(alloc, 'e');
     _ = try runtime.appendApiKeyByte(alloc, 'y');
+
+    // The save targets the active entry's per-provider key file.
+    runtime.setCustomProviderEntry("quick-gateway");
 
     var entry = custom_providers.Entry{
         .name = try alloc.dupe(u8, "quick-gateway"),

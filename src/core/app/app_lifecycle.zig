@@ -1145,7 +1145,10 @@ fn configuredProviderSelection(
         .gateway => settings.model orelse default_model,
         .codex => settings.codex_model orelse return error.CodexModelNotSelected,
         .grok => settings.grok_model orelse return error.GrokModelNotSelected,
-        .custom => settings.custom_model orelse return error.CustomModelNotSelected,
+        // An entry configured through the sign-in flow may not have picked a
+        // model yet; fall back to the compiled default rather than refusing
+        // to start.
+        .custom => settings.custom_model orelse default_model,
     };
     return .{ .provider = provider, .model = model };
 }

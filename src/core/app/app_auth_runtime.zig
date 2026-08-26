@@ -77,6 +77,91 @@ pub fn Runtime(comptime App: type) type {
             "No API key is available for this provider. Paste one below, or set the " ++
             "configured environment variable and try again.";
 
+        /// Entry name reused for OpenAI-compatible sign-in when no custom entry
+        /// is active yet.
+        const default_custom_provider_name = "openai-compatible";
+
+        /// Writes the accepted base URL (and provider selection) so the key
+        /// saved next lands under a fully configured entry. Runs before the key
+        /// save starts; on failure nothing is changed and the stage stays open.
+        fn persistCustomProviderSetup(app: *App) !void {
+            const url = app.auth.pendingBaseUrl();
+            var settings = try config_runtime.loadMergedSettings(app.alloc, app.workspace_root);
+            defer settings.deinit(app.alloc);
+
+            // Reuse the active entry when there is one; otherwise adopt the
+            // canonical flow name.
+            var name_buf: [64]u8 = undefined;
+            const name: []const u8 = if (provider_runtime.provider(app) == .custom)
+                provider_runtime.customName(app) orelse &.{}
+            else
+                &.{};
+            const entry_name = if (name.len > 0) blk: {
+                @memcpy(name_buf[0..name.len], name);
+                break :blk name_buf[0..name.len];
+            } else default_custom_provider_name;
+
+            // Keep the configured env-var fallback stable across edits: reuse
+            // the existing entry's variable when present, else derive one.
+            var env_buf: [128]u8 = undefined;
+            const api_key_env = blk: {
+                if (custom_providers.find(settings.custom_providers.items, entry_name)) |entry| {
+                    const copied = @min(entry.api_key_env.len, env_buf.len);
+                    @memcpy(env_buf[0..copied], entry.api_key_env[0..copied]);
+                    break :blk env_buf[0..copied];
+                }
+                break :blk deriveApiKeyName(&env_buf, entry_name);
+            };
+
+            const attempt = config_runtime.attemptUserPreferences(app.alloc, .{
+                .provider = .custom,
+                .custom_provider_name = entry_name,
+                .custom_provider_upsert = .{
+                    .name = entry_name,
+                    .base_url = url,
+                    .api_key_env = api_key_env,
+                },
+            });
+            switch (attempt) {
+                .outcome => {},
+                .failure => |failure| return failure.err,
+            }
+            app.auth.clearPendingBaseUrl();
+
+            // Adopt the new selection live and point model discovery at it.
+            // An unset custom_model stays unset; startup falls back to the
+            // compiled default until /model picks one from the endpoint.
+            if (comptime @hasField(App, "provider_selection")) {
+                const model_value = settings.custom_model orelse provider_runtime.model(app);
+                var owned_model = try app.alloc.dupe(u8, model_value);
+                errdefer app.alloc.free(owned_model);
+                var owned_name = try app.alloc.dupe(u8, entry_name);
+                errdefer app.alloc.free(owned_name);
+                app.provider_selection.adoptOwnedCustom(.custom, &owned_model, &owned_name);
+            }
+
+            if (comptime @hasDecl(App, "startModelCacheWarmup")) app.startModelCacheWarmup();
+            syncCustomProviderEntry(app);
+        }
+
+        /// OPENAI_COMPATIBLE_API_KEY-style fallback for fresh entries; stored
+        /// login keys take precedence over it anyway.
+        fn deriveApiKeyName(buf: []u8, name: []const u8) []const u8 {
+            var used: usize = 0;
+            for (name) |char| {
+                if (used + 1 >= buf.len) break;
+                buf[used] = if (std.ascii.isAlphanumeric(char))
+                    std.ascii.toUpper(char)
+                else
+                    '_';
+                used += 1;
+            }
+            const suffix = "_API_KEY";
+            const suffix_len = @min(suffix.len, buf.len - used);
+            @memcpy(buf[used..][0..suffix_len], suffix[0..suffix_len]);
+            return buf[0 .. used + suffix_len];
+        }
+
         /// Mirrors the active provider selection into the auth picker so the
         /// custom-provider sign-in row appears only while a custom entry is active.
         pub fn syncCustomProviderEntry(app: *App) void {
@@ -149,7 +234,7 @@ pub fn Runtime(comptime App: type) type {
                         .body = custom_missing_key_message,
                     }, true);
                     if (!app.auth.pickerView().active) {
-                        app.auth.openCustomApiKeyPickerFromRoot(app.alloc);
+                        try openCustomProviderFlow(app);
                     }
                     app.shell.render_requests.request(.footer);
                     return false;
@@ -372,8 +457,7 @@ pub fn Runtime(comptime App: type) type {
                     .chatgpt_login => try beginChatGptSignIn(app),
                     .grok_login => try beginGrokSignIn(app),
                     .custom_login => {
-                        app.auth.openCustomApiKeyPickerFromRoot(app.alloc);
-                        app.shell.render_requests.request(.footer);
+                        try openCustomProviderFlow(app);
                     },
                     .setup => {
                         if (comptime !runtime_profile.allows(App, .native_auth)) {
@@ -416,6 +500,16 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 }
             }
+            if (app.auth.baseUrlEntryActive()) {
+                switch (byte) {
+                    3, 4 => _ = app.auth.popPickerStage(app.alloc),
+                    '\r', '\n' => try submitBaseUrlEntry(app),
+                    8, 127 => _ = app.auth.deleteBaseUrlByte(),
+                    else => _ = try app.auth.appendBaseUrlByte(app.alloc, byte),
+                }
+                app.shell.render_requests.request(.footer);
+                return true;
+            }
             if (!app.auth.apiKeyEntryActive()) return false;
             switch (byte) {
                 3, 4 => _ = app.auth.popPickerStage(app.alloc),
@@ -428,7 +522,8 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn routeAuthPickerEscapeAction(app: *App, action: anytype) bool {
-            if (!app.auth.signInEntryActive() and !app.auth.apiKeyEntryActive()) return false;
+            if (!app.auth.signInEntryActive() and !app.auth.apiKeyEntryActive() and
+                !app.auth.baseUrlEntryActive()) return false;
             return switch (action) {
                 .escape, .remapped_byte => false,
                 else => true,
@@ -544,8 +639,70 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
+        const default_openai_compatible_base_url = "http://127.0.0.1:4000/v1";
+
+        /// The URL the OpenAI-compatible flow should prefill: the active
+        /// entry's base URL when one is configured, otherwise a local gateway.
+        fn customProviderPrefillUrl(app: *App, buf: []u8) []const u8 {
+            if (provider_runtime.provider(app) == .custom) {
+                if (provider_runtime.customName(app)) |name| {
+                    var settings = config_runtime.loadMergedSettings(app.alloc, app.workspace_root) catch
+                        return customProviderPrefillUrlFallback(buf);
+                    defer settings.deinit(app.alloc);
+                    if (custom_providers.find(settings.custom_providers.items, name)) |entry| {
+                        const copied = @min(entry.base_url.len, buf.len);
+                        @memcpy(buf[0..copied], entry.base_url[0..copied]);
+                        return buf[0..copied];
+                    }
+                }
+            }
+            return customProviderPrefillUrlFallback(buf);
+        }
+
+        fn customProviderPrefillUrlFallback(buf: []u8) []const u8 {
+            const copied = @min(default_openai_compatible_base_url.len, buf.len);
+            @memcpy(buf[0..copied], default_openai_compatible_base_url[0..copied]);
+            return buf[0..copied];
+        }
+
+        /// Opens the two-step OpenAI-compatible sign-in flow at base URL entry.
+        fn openCustomProviderFlow(app: *App) !void {
+            var url_buf: [2048]u8 = undefined;
+            const prefill = customProviderPrefillUrl(app, &url_buf);
+            app.auth.openCustomProviderPicker(app.alloc, prefill);
+            app.shell.render_requests.request(.footer);
+        }
+
+        fn submitBaseUrlEntry(app: *App) !void {
+            const accepted = app.auth.acceptBaseUrl(app.alloc) catch |err| {
+                try app.writeDomainNotice(.{
+                    .topic = "auth",
+                    .tone = .@"error",
+                    .body = switch (err) {
+                        error.InvalidCustomProviderBaseUrl => "That does not look like a valid http(s) endpoint URL.",
+                        error.InsecureCustomProviderBaseUrl => "Plain http is only allowed for loopback hosts like 127.0.0.1; use https for remote endpoints.",
+                    },
+                }, true);
+                app.shell.render_requests.request(.footer);
+                return;
+            };
+            if (!accepted) return;
+            app.shell.render_requests.request(.footer);
+        }
+
         fn submitApiKeyEntry(app: *App) !void {
             if (app.auth.pickerView().api_key_mask_count == 0) return;
+            if (app.auth.pendingBaseUrl().len > 0) {
+                persistCustomProviderSetup(app) catch |err| {
+                    debug_trace.logf("auth", "custom provider setup failed err={s}", .{@errorName(err)});
+                    try app.writeDomainNotice(.{
+                        .topic = "auth",
+                        .tone = .@"error",
+                        .body = "Could not save the provider settings. Nothing was changed; try again.",
+                    }, true);
+                    return;
+                };
+            }
             switch (app.auth.beginApiKeySave(app.alloc)) {
                 .started => app.shell.render_requests.request(.footer),
                 .empty => {},

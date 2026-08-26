@@ -85,12 +85,22 @@ pub const WorkspaceDirectoryMutation = struct {
     command_line_directories: []const []const u8 = &.{},
 };
 
+pub const CustomProviderUpsert = struct {
+    name: []const u8,
+    base_url: []const u8,
+    api_key_env: []const u8,
+};
+
 pub const UserSettingsPatch = struct {
     model: ?[]const u8 = null,
     provider: ?model_provider.ProviderId = null,
     /// Entry name written into the `provider` key when `provider` is `.custom`;
     /// null writes the bare class tag instead.
     custom_provider_name: ?[]const u8 = null,
+    /// Creates or updates one customProviders entry from the interactive
+    /// OpenAI-compatible sign-in flow. Existing per-entry fields beyond the
+    /// three owned keys are preserved.
+    custom_provider_upsert: ?CustomProviderUpsert = null,
     codex_model: ?[]const u8 = null,
     grok_model: ?[]const u8 = null,
     custom_model: ?[]const u8 = null,
@@ -117,6 +127,7 @@ pub const UserSettingsPatch = struct {
             self.codex_model == null and
             self.grok_model == null and
             self.custom_model == null and
+            self.custom_provider_upsert == null and
             self.permission_mode == null and
             self.credential_source == null and
             !self.clear_credential_source and
@@ -884,6 +895,59 @@ test "clearing the credential choice removes the key rather than blanking it" {
     try std.testing.expect(!application.changed);
 }
 
+test "custom provider upsert creates then preserves unknown entry fields" {
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+
+    var root = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena.allocator(),
+        "{}",
+        .{},
+    );
+    const upsert: CustomProviderUpsert = .{
+        .name = "quick-gateway",
+        .base_url = "http://127.0.0.1:4000/v1",
+        .api_key_env = "OPENCODE_API_KEY",
+    };
+    const first = try applyUserPatchToRoot(arena.allocator(), &root, .{
+        .custom_provider_upsert = upsert,
+        .provider = .custom,
+        .custom_provider_name = "quick-gateway",
+    });
+    try std.testing.expect(first.changed);
+    const providers = root.object.get("customProviders").?.object;
+    const entry = providers.get("quick-gateway").?.object;
+    try std.testing.expectEqualStrings("http://127.0.0.1:4000/v1", entry.get("baseUrl").?.string);
+    try std.testing.expectEqualStrings("OPENCODE_API_KEY", entry.get("apiKeyEnv").?.string);
+    try std.testing.expectEqualStrings("openai-chat-completions", entry.get("wire").?.string);
+
+    // Re-applying the identical upsert is a no-op.
+    const second = try applyUserPatchToRoot(arena.allocator(), &root, .{
+        .custom_provider_upsert = upsert,
+    });
+    try std.testing.expect(!second.changed);
+
+    // Unknown per-entry fields survive an update that changes the URL.
+    // Mutate through the real tree: a by-value ObjectMap copy shares storage
+    // with the document and writing through the copy corrupts both views.
+    const providers_ptr = root.object.getPtr("customProviders").?;
+    const entry_mut = providers_ptr.object.getPtr("quick-gateway").?;
+    try entry_mut.object.put(arena.allocator(), "extra", .{ .bool = true });
+    const third = try applyUserPatchToRoot(arena.allocator(), &root, .{
+        .custom_provider_upsert = .{
+            .name = "quick-gateway",
+            .base_url = "https://api.example.com/v1",
+            .api_key_env = "OPENCODE_API_KEY",
+        },
+    });
+    try std.testing.expect(third.changed);
+    const updated = root.object.get("customProviders").?.object.get("quick-gateway").?.object;
+    try std.testing.expectEqualStrings("https://api.example.com/v1", updated.get("baseUrl").?.string);
+    try std.testing.expect(updated.get("extra") != null);
+}
+
 test "provider patch keeps independent provider models" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);
@@ -997,8 +1061,89 @@ fn applyUserPatchToRoot(
             application.changed = try putBool(arena, &notifications.object, "max", enabled) or application.changed;
         }
     }
+    if (patch.custom_provider_upsert) |upsert| {
+        application.changed = try upsertCustomProviderEntry(arena, root, upsert) or application.changed;
+    }
     try cleanupLegacyWorkspacePreferences(arena, root, patch, &application);
     return application;
+}
+
+/// Upserts one customProviders entry, preserving any per-entry fields the
+/// three owned keys do not cover.
+fn upsertCustomProviderEntry(
+    arena: Allocator,
+    root: *std.json.Value,
+    upsert: CustomProviderUpsert,
+) !bool {
+    try custom_providers.validateName(upsert.name);
+    try custom_providers.validateBaseUrl(upsert.base_url);
+
+    var providers = if (root.object.getPtr("customProviders")) |value| blk: {
+        if (value.* != .object) return error.InvalidSettingsFormat;
+        break :blk value;
+    } else blk: {
+        try root.object.put(arena, "customProviders", .{ .object = .empty });
+        break :blk root.object.getPtr("customProviders").?;
+    };
+
+    const existing: ?std.json.ObjectMap = if (providers.object.get(upsert.name)) |value| switch (value) {
+        .object => |map| map,
+        else => return error.InvalidSettingsFormat,
+    } else null;
+
+    // Build a fresh map rather than mutating a by-value copy of the stored
+    // one: copying an array-hash-map struct and writing through the copy
+    // leaves both views disagreeing about ownership.
+    var entry: std.json.ObjectMap = .empty;
+    errdefer entry.deinit(arena);
+    if (existing) |previous| {
+        var iterator = previous.iterator();
+        while (iterator.next()) |item| {
+            const key = item.key_ptr.*;
+            if (std.mem.eql(u8, key, "baseUrl") or
+                std.mem.eql(u8, key, "apiKeyEnv") or
+                std.mem.eql(u8, key, "wire")) continue;
+            try entry.put(arena, key, item.value_ptr.*);
+        }
+    }
+    try entry.put(arena, "baseUrl", .{ .string = try arena.dupe(u8, upsert.base_url) });
+    try entry.put(arena, "apiKeyEnv", .{ .string = try arena.dupe(u8, upsert.api_key_env) });
+    try entry.put(arena, "wire", .{ .string = "openai-chat-completions" });
+
+    if (existing) |previous| {
+        if (jsonObjectsEqual(previous, entry)) return false;
+    }
+    try providers.object.put(arena, try arena.dupe(u8, upsert.name), .{ .object = entry });
+    return true;
+}
+
+fn jsonObjectsEqual(a: std.json.ObjectMap, b: std.json.ObjectMap) bool {
+    if (a.count() != b.count()) return false;
+    var iterator = a.iterator();
+    while (iterator.next()) |item| {
+        const other = b.get(item.key_ptr.*) orelse return false;
+        if (!jsonValuesEqual(item.value_ptr.*, other)) return false;
+    }
+    return true;
+}
+
+fn jsonValuesEqual(a: std.json.Value, b: std.json.Value) bool {
+    return switch (a) {
+        .string => |s| b == .string and std.mem.eql(u8, s, b.string),
+        .bool => |v| b == .bool and v == b.bool,
+        .integer => |v| b == .integer and v == b.integer,
+        .float => |v| b == .float and v == b.float,
+        .null => b == .null,
+        .number_string => |s| b == .number_string and std.mem.eql(u8, s, b.number_string),
+        .object => |map| b == .object and jsonObjectsEqual(map, b.object),
+        .array => |list| blk: {
+            if (b != .array or list.items.len != b.array.items.len) break :blk false;
+            for (list.items, b.array.items) |left, right| {
+                if (!jsonValuesEqual(left, right)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
 }
 
 fn removeRetiredPresentationSettings(root: *std.json.ObjectMap) bool {
