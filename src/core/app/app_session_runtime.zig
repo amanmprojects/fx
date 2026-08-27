@@ -338,6 +338,9 @@ pub const ResumeHandoff = struct {
 
 pub const SessionPreferencePatch = struct {
     provider: ?model_provider.ProviderId = null,
+    /// Active `customProviders` entry name when `provider` is `.custom`; null
+    /// writes the bare class tag, which names no entry on reload.
+    custom_provider_name: ?[]const u8 = null,
     model: ?[]const u8 = null,
     effort: ?types.ReasoningEffort = null,
     fast_mode: ?bool = null,
@@ -345,6 +348,7 @@ pub const SessionPreferencePatch = struct {
     pub fn userSettingsPatch(self: SessionPreferencePatch) config_runtime.UserSettingsPatch {
         var patch = config_runtime.UserSettingsPatch{
             .provider = self.provider,
+            .custom_provider_name = self.custom_provider_name,
             .effort = self.effort,
             .fast_mode = self.fast_mode,
         };

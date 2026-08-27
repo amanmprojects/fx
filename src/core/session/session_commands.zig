@@ -760,6 +760,7 @@ pub fn Commands(comptime App: type) type {
             try setResolvedModelRuntime(app, model, true);
             var patch = app_session_runtime.SessionPreferencePatch{
                 .provider = provider_runtime.provider(app),
+                .custom_provider_name = provider_runtime.customName(app),
                 .model = model,
             };
             const capabilities = model_capabilities.resolveForApp(App, app, model);

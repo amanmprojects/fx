@@ -1779,9 +1779,19 @@ const App = struct {
     }
 
     pub fn startModelCacheWarmup(self: *App) void {
-        // No third-party requests at startup for custom providers; discovery
-        // stays lazy behind /models and manual ids always work.
-        if (provider_runtime.provider(self) == .custom) return;
+        self.warmupModelCache(false);
+    }
+
+    pub fn ensureModelCache(self: *App) void {
+        self.warmupModelCache(true);
+    }
+
+    /// `allow_custom` separates startup from on-demand discovery: startup never
+    /// issues third-party requests for custom providers (discovery stays lazy
+    /// behind /models and manual ids always work), while the model picker and
+    /// the /models menu warm the configured endpoint's catalog on first open.
+    fn warmupModelCache(self: *App, allow_custom: bool) void {
+        if (provider_runtime.provider(self) == .custom and !allow_custom) return;
         if (comptime host_profile.cooperative_agent) {
             if (self.auth.credentialNeedsRefresh()) {
                 debug_trace.logf("auth", "model_cache_warmup_deferred reason=credential_refresh_required", .{});
@@ -1797,10 +1807,6 @@ const App = struct {
                 self.auth.modelCatalogAccess(),
             );
         }
-    }
-
-    pub fn ensureModelCache(self: *App) void {
-        self.startModelCacheWarmup();
     }
 
     pub fn isModelCacheLoading(self: *App) bool {
@@ -3306,6 +3312,7 @@ fn fullEntryConfig() app_entry_runtime.Config {
         .grok_cli_model_catalog = xai_grok_models.cli_model_catalog_provider,
         .grok_model_catalog = xai_grok_models.model_catalog_provider,
         .custom_agent_stream = builtin_providers.agentStream(.custom),
+        .custom_cli_model_catalog = openai_compatible_models.cli_model_catalog_provider,
         .custom_model_catalog = openai_compatible_models.model_catalog_provider,
         .background_process_provider = background_process.provider,
         .url_opener = url_opener.native_opener,
@@ -3351,6 +3358,7 @@ fn localEntryConfig() app_entry_runtime.Config {
         .grok_cli_model_catalog = xai_grok_models.cli_model_catalog_provider,
         .grok_model_catalog = xai_grok_models.model_catalog_provider,
         .custom_agent_stream = builtin_providers.agentStream(.custom),
+        .custom_cli_model_catalog = openai_compatible_models.cli_model_catalog_provider,
         .custom_model_catalog = openai_compatible_models.model_catalog_provider,
         .background_process_provider = background_process.provider,
         .url_opener = url_opener.native_opener,
@@ -3393,6 +3401,7 @@ fn emptyEntryConfig() app_entry_runtime.Config {
         .grok_cli_model_catalog = xai_grok_models.cli_model_catalog_provider,
         .grok_model_catalog = xai_grok_models.model_catalog_provider,
         .custom_agent_stream = builtin_providers.agentStream(.custom),
+        .custom_cli_model_catalog = openai_compatible_models.cli_model_catalog_provider,
         .custom_model_catalog = openai_compatible_models.model_catalog_provider,
         .background_process_provider = background_process.provider,
         .url_opener = url_opener.native_opener,
