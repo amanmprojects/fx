@@ -1,5 +1,6 @@
 const std = @import("std");
 const auth_runtime = @import("../auth/auth_runtime.zig");
+const custom_providers = @import("../config/custom_providers.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const agent_steps = @import("../config/agent_steps.zig");
@@ -117,6 +118,22 @@ pub fn collect(
         snapshot.provider,
         detailed.settings.credential_source,
     );
+    if (snapshot.provider == .custom and snapshot.auth.active_source == null) {
+        if (detailed.settings.custom_provider_name) |custom_name| {
+            if (custom_providers.find(detailed.settings.custom_providers.items, custom_name)) |entry| {
+                const stored = custom_providers.readStoredApiKey(alloc, entry) catch null;
+                defer if (stored) |key| {
+                    @memset(key, 0);
+                    alloc.free(key);
+                };
+                const has_key = (stored != null) or (custom_providers.readApiKey(entry) != null);
+                if (has_key) {
+                    snapshot.auth.active_source = .custom_api_key;
+                    snapshot.auth.gateway_connected = false;
+                }
+            }
+        }
+    }
 
     try appendConfigCheck(&checks, alloc, paths, detailed.diagnostics);
     try appendConfigDiagnosticChecks(&checks, alloc, detailed.diagnostics);

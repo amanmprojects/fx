@@ -335,6 +335,25 @@ pub fn loadStartupStatus(
         settings.credential_source,
     );
     errdefer auth_status.deinit(alloc);
+    // Custom providers do not use the gateway credential walk; synthesize a
+    // snapshot from the active entry's resolved key so `fx status` and TUI
+    // report `auth` correctly instead of `missing`.
+    if (configured_selection.provider == .custom and auth_status.active_source == null) {
+        if (settings.custom_provider_name) |custom_name| {
+            if (custom_providers.find(settings.custom_providers.items, custom_name)) |entry| {
+                const stored = custom_providers.readStoredApiKey(alloc, entry) catch null;
+                defer if (stored) |key| {
+                    @memset(key, 0);
+                    alloc.free(key);
+                };
+                const has_key = (stored != null) or (custom_providers.readApiKey(entry) != null);
+                if (has_key) {
+                    auth_status.active_source = .custom_api_key;
+                    auth_status.gateway_connected = false;
+                }
+            }
+        }
+    }
 
     const result = StartupStatus{
         .workspace_root = workspace_root,

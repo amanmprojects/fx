@@ -53,6 +53,7 @@ pub const Config = struct {
     grok_cli_model_catalog: ?gateway_provider.CliModelCatalogProvider = null,
     grok_model_catalog: ?model_catalog.Provider = null,
     custom_agent_stream: ?agent_stream_provider.Provider = null,
+    custom_cli_model_catalog: ?gateway_provider.CliModelCatalogProvider = null,
     custom_model_catalog: ?model_catalog.Provider = null,
     background_process_provider: background_process_provider.Provider =
         background_process_provider.unavailable_provider,
@@ -405,6 +406,7 @@ fn cliSurfaceConfig(cfg: Config) cli_surface.Config {
         .grok_cli_model_catalog = cfg.grok_cli_model_catalog,
         .grok_model_catalog = cfg.grok_model_catalog,
         .custom_agent_stream = cfg.custom_agent_stream,
+        .custom_cli_model_catalog = cfg.custom_cli_model_catalog,
         .custom_model_catalog = cfg.custom_model_catalog,
         .background_process_provider = cfg.background_process_provider,
         .url_opener = cfg.url_opener,
