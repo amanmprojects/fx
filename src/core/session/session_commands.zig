@@ -1037,6 +1037,7 @@ pub fn Commands(comptime App: type) type {
                 app,
                 .{
                     .provider = provider_runtime.provider(app),
+                    .custom_provider_name = provider_runtime.customName(app),
                     .model = resolved,
                 },
                 "model",

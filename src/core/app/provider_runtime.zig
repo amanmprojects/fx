@@ -54,7 +54,9 @@ pub const Runtime = struct {
     }
 
     /// Transfers `owned_model` into the runtime. All fallible preparation must
-    /// finish before this no-fail publication boundary.
+    /// finish before this no-fail publication boundary. A model swap within the
+    /// custom class keeps the active entry name; only leaving the class clears
+    /// it (custom entry adoption goes through `adoptOwnedCustom`).
     pub fn adoptOwned(
         self: *Self,
         target_provider: model_provider.ProviderId,
@@ -63,8 +65,10 @@ pub const Runtime = struct {
         self.model.deinit(self.alloc);
         self.model = .fromOwnedSlice(owned_model.*);
         owned_model.* = &.{};
-        self.custom_name.deinit(self.alloc);
-        self.custom_name = .empty;
+        if (target_provider != .custom) {
+            self.custom_name.deinit(self.alloc);
+            self.custom_name = .empty;
+        }
         self.active_provider = target_provider;
     }
 
@@ -168,4 +172,27 @@ test "provider runtime adopts an owned selection without a fallible publication"
     try std.testing.expectEqual(@as(usize, 0), codex_model.len);
     try std.testing.expectEqual(model_provider.ProviderId.codex, runtime.selection().provider);
     try std.testing.expectEqualStrings("gpt-model", runtime.selection().model);
+}
+
+test "custom model swaps preserve the entry name until the class changes" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    var custom_model = try alloc.dupe(u8, "hy3");
+    var name = try alloc.dupe(u8, "opencode-go");
+    runtime.adoptOwnedCustom(.custom, &custom_model, &name);
+    try std.testing.expectEqual(model_provider.ProviderId.custom, runtime.selection().provider);
+    try std.testing.expectEqualStrings("opencode-go", runtime.customName().?);
+
+    // A model swap within the custom class keeps the active entry name so
+    // preference persistence keeps writing the entry, not the bare class tag.
+    var swapped = try alloc.dupe(u8, "kimi-k3");
+    runtime.adoptOwned(.custom, &swapped);
+    try std.testing.expectEqualStrings("opencode-go", runtime.customName().?);
+
+    // Leaving the custom class clears the name.
+    var gateway_model = try alloc.dupe(u8, "gateway/model");
+    runtime.adoptOwned(.gateway, &gateway_model);
+    try std.testing.expectEqual(@as(?[]const u8, null), runtime.customName());
 }
