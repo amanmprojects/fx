@@ -6,7 +6,6 @@ const diff_mod = @import("../output/diff.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const context_contract = @import("../workspace/context_contract.zig");
-const sandbox = @import("../permissions/sandbox.zig");
 const auto_classifier_context = @import("../permissions/auto_classifier_context.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const notification_contract = @import("../notifications/notification_contract.zig");
@@ -18,6 +17,7 @@ const command_output_content = @import("../tooling/command_output_content.zig");
 const paste_blocks = @import("../input/pasted_blocks.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const types = @import("../shared/types.zig");
+const model_provider = @import("../config/model_provider.zig");
 const assistant_presentation = @import("assistant_presentation.zig");
 
 pub const AgentTurnSettings = struct {
@@ -60,11 +60,18 @@ pub const QueuedPrompt = struct {
     images: []types.ImageAttachment,
     authorized_image_catalog: []types.ImageAttachment = &.{},
     model: []u8,
+    provider: model_provider.ProviderId = .gateway,
+    /// Resolved chat-completions endpoint for `.custom` jobs; null keeps the
+    /// gateway default. Set at queue time so the job survives provider switches.
+    chat_url_override: ?[]u8 = null,
+    /// Active customProviders entry name for `.custom` jobs; borrowed for the
+    /// lifetime of the job (owned by the app's provider selection).
+    custom_provider_name: []const u8 = &.{},
     api_key: []u8,
     gateway_team: ?[]u8 = null,
     credential_source: ?types.CredentialSource = null,
+    account_id: ?[]u8 = null,
     permission_mode: types.PermissionMode,
-    sandbox_backend: sandbox.BackendKind = .none,
     history: []types.HistoryTurn,
     root_user_intent_context: []u8 = &.{},
     grants: []types.PermissionGrant,
@@ -182,7 +189,6 @@ const SnapshotFileOwnershipState = struct {
 
 pub const PermissionSnapshot = struct {
     mode: types.PermissionMode,
-    sandbox_backend: sandbox.BackendKind,
 };
 
 pub const CommandOutputChunk = struct {
@@ -1070,6 +1076,12 @@ pub const WorkerRuntime = struct {
         }
     }
 
+    pub fn isProcessing(self: *WorkerRuntime) bool {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        return self.worker_processing;
+    }
+
     pub fn snapshotState(
         self: *WorkerRuntime,
         alloc: std.mem.Allocator,
@@ -1167,7 +1179,6 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         for (self.queued_prompts.items) |*prompt| {
             prompt.permission_mode = snapshot.mode;
-            prompt.sandbox_backend = snapshot.sandbox_backend;
         }
     }
 
@@ -1229,7 +1240,6 @@ pub const WorkerRuntime = struct {
             types.freePermissionGrantSlice(alloc, prompt.grants);
             prompt.grants = next_grants;
             prompt.permission_mode = snapshot.mode;
-            prompt.sandbox_backend = snapshot.sandbox_backend;
         }
     }
 
@@ -1949,8 +1959,10 @@ pub fn freeQueuedPrompt(alloc: std.mem.Allocator, prompt: QueuedPrompt) void {
     types.freeImageAttachmentSlice(alloc, prompt.images);
     types.freeImageAttachmentSlice(alloc, prompt.authorized_image_catalog);
     alloc.free(prompt.model);
+    if (prompt.chat_url_override) |chat_url| alloc.free(chat_url);
     secret.zeroAndFree(alloc, prompt.api_key);
     if (prompt.gateway_team) |team| alloc.free(team);
+    if (prompt.account_id) |account_id| alloc.free(account_id);
     types.freeHistoryTurnSlice(alloc, prompt.history);
     if (prompt.root_user_intent_context.len > 0) alloc.free(prompt.root_user_intent_context);
     types.freePermissionGrantSlice(alloc, prompt.grants);
@@ -2949,11 +2961,9 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
-    var first_prompt = try makePrompt(alloc, "first", "old");
-    first_prompt.sandbox_backend = .macos;
+    const first_prompt = try makePrompt(alloc, "first", "old");
     try runtime.enqueuePrompt(alloc, first_prompt);
-    var second_prompt = try makePrompt(alloc, "second", "old");
-    second_prompt.sandbox_backend = .macos;
+    const second_prompt = try makePrompt(alloc, "second", "old");
     try runtime.enqueuePrompt(alloc, second_prompt);
     try std.testing.expectEqual(@as(usize, 2), runtime.queuePreview().count);
 
@@ -2977,19 +2987,15 @@ test "queue, event, snapshot, sync, history, and grant behavior" {
     try std.testing.expectEqualStrings("next", runtime.queued_prompts.items[0].model);
     runtime.syncQueuedPromptPermissionSnapshot(.{
         .mode = .ask,
-        .sandbox_backend = .none,
     });
     try std.testing.expectEqual(types.PermissionMode.ask, runtime.queued_prompts.items[0].permission_mode);
-    try std.testing.expectEqual(sandbox.BackendKind.none, runtime.queued_prompts.items[0].sandbox_backend);
     try std.testing.expectEqual(types.PermissionMode.auto, job.permission_mode);
-    try std.testing.expectEqual(sandbox.BackendKind.macos, job.sandbox_backend);
 
     const grant_source = try alloc.alloc(types.PermissionGrant, 1);
     defer types.freePermissionGrantSlice(alloc, grant_source);
     grant_source[0] = try makeGrant(alloc, "read_file", "/tmp/a");
     try runtime.syncQueuedPromptPermissionState(alloc, grant_source, .{
         .mode = .auto,
-        .sandbox_backend = .none,
     });
     grant_source[0].tool_name[0] = 'R';
     grant_source[0].target_path[1] = 'T';
@@ -4082,55 +4088,45 @@ test "effectiveAgentTurnSettings prefers active turn settings until cleared" {
     try std.testing.expectEqual(types.ReasoningEffort.literal("low"), fallback.effort);
 }
 
-test "effective permission snapshot keeps a held turn pair until cleared" {
+test "effective permission snapshot keeps a held turn mode until cleared" {
     var runtime = WorkerRuntime{};
     defer runtime.deinit(std.testing.allocator);
 
     runtime.setActivePermissionSnapshot(.{
         .mode = .auto,
-        .sandbox_backend = .macos,
     });
     const active = runtime.effectivePermissionSnapshot(.{
         .mode = .ask,
-        .sandbox_backend = .none,
     });
     try std.testing.expectEqual(types.PermissionMode.auto, active.mode);
-    try std.testing.expectEqual(sandbox.BackendKind.macos, active.sandbox_backend);
 
     runtime.clearActivePermissionSnapshot();
     const next = runtime.effectivePermissionSnapshot(.{
         .mode = .ask,
-        .sandbox_backend = .none,
     });
     try std.testing.expectEqual(types.PermissionMode.ask, next.mode);
-    try std.testing.expectEqual(sandbox.BackendKind.none, next.sandbox_backend);
 }
 
-test "queued permission pair updates from ask to auto without rewriting held turn" {
+test "queued permission mode updates from ask to auto without rewriting held turn" {
     const alloc = std.testing.allocator;
     var runtime = WorkerRuntime{};
     defer runtime.deinit(alloc);
 
     var held_prompt = try makePrompt(alloc, "held", "model");
     held_prompt.permission_mode = .ask;
-    held_prompt.sandbox_backend = .none;
     try runtime.enqueuePrompt(alloc, held_prompt);
     var queued_prompt = try makePrompt(alloc, "queued", "model");
     queued_prompt.permission_mode = .ask;
-    queued_prompt.sandbox_backend = .none;
     try runtime.enqueuePrompt(alloc, queued_prompt);
 
     const active = (try runtime.waitAndTakeNextPrompt(alloc)).?;
     defer freeQueuedPrompt(alloc, active);
     runtime.syncQueuedPromptPermissionSnapshot(.{
         .mode = .auto,
-        .sandbox_backend = .macos,
     });
 
     try std.testing.expectEqual(types.PermissionMode.ask, active.permission_mode);
-    try std.testing.expectEqual(sandbox.BackendKind.none, active.sandbox_backend);
     try std.testing.expectEqual(types.PermissionMode.auto, runtime.queued_prompts.items[0].permission_mode);
-    try std.testing.expectEqual(sandbox.BackendKind.macos, runtime.queued_prompts.items[0].sandbox_backend);
 }
 
 test "submitted text only queues while a prompt is active" {

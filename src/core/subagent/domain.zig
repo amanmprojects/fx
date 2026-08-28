@@ -3,6 +3,7 @@ const mcp_access = @import("../mcp/access_policy.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const session_layout = @import("../session/session_layout.zig");
 const types = @import("../shared/types.zig");
+const model_provider = @import("../config/model_provider.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -339,9 +340,11 @@ pub const AdmissionSnapshot = struct {
     parent_id: []u8,
     source_id: []u8,
     model: []u8,
+    provider: model_provider.ProviderId = .gateway,
+    /// Owned customProviders entry name when `provider` is `.custom`.
+    custom_provider_name: []u8 = &.{},
     effort: types.ReasoningEffort,
     permission_mode: types.PermissionMode = .yolo,
-    sandbox_backend: types.BackendKind,
     tool_names: [][]u8,
     rules: types.PermissionRuleSet,
     grants: []types.PermissionGrant,
@@ -354,6 +357,8 @@ pub const AdmissionSnapshot = struct {
         alloc.free(self.parent_id);
         alloc.free(self.source_id);
         alloc.free(self.model);
+        if (self.custom_provider_name.len > 0) alloc.free(self.custom_provider_name);
+        if (self.custom_provider_name.len > 0) alloc.free(self.custom_provider_name);
         freeStrings(alloc, self.tool_names);
         self.rules.deinit(alloc);
         types.freePermissionGrantSlice(alloc, self.grants);
@@ -392,9 +397,14 @@ pub const AdmissionSnapshot = struct {
             .parent_id = parent_id,
             .source_id = source_id,
             .model = model,
+            .provider = self.provider,
+            .custom_provider_name = if (self.custom_provider_name.len > 0)
+                try alloc.dupe(u8, self.custom_provider_name)
+            else
+                &.{},
+
             .effort = self.effort,
             .permission_mode = self.permission_mode,
-            .sandbox_backend = self.sandbox_backend,
             .tool_names = tool_names,
             .rules = rules,
             .grants = grants,
@@ -410,9 +420,12 @@ pub const AdmissionInput = struct {
     parent_id: []const u8,
     source_id: []const u8,
     model: []const u8,
+    provider: model_provider.ProviderId = .gateway,
+    /// Borrowed customProviders entry name when `provider` is `.custom`.
+    custom_provider_name: []const u8 = &.{},
+
     effort: types.ReasoningEffort,
     permission_mode: types.PermissionMode = .yolo,
-    sandbox_backend: types.BackendKind,
     tool_names: []const []const u8 = &.{},
     rules: types.PermissionRuleSet = .{},
     grants: []const types.PermissionGrant = &.{},
@@ -488,9 +501,9 @@ pub fn captureAdmission(
         .parent_id = parent_id,
         .source_id = source_id,
         .model = model,
+        .provider = input.provider,
         .effort = input.effort,
         .permission_mode = input.permission_mode,
-        .sandbox_backend = input.sandbox_backend,
         .tool_names = tool_names,
         .rules = rules,
         .grants = grants,

@@ -1,6 +1,7 @@
 const std = @import("std");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
+const model_provider = @import("../config/model_provider.zig");
 const session_event = @import("session_event.zig");
 const types = @import("../shared/types.zig");
 
@@ -283,6 +284,12 @@ fn durablePreferencesEqual(
     right: session_codec.DurableSessionPreferences,
 ) bool {
     return std.mem.eql(u8, left.model, right.model) and
+        model_provider.sameRoute(
+            left.provider,
+            left.custom_provider_name,
+            right.provider,
+            right.custom_provider_name,
+        ) and
         left.effort.eql(right.effort) and
         left.fast_mode == right.fast_mode;
 }
@@ -456,16 +463,42 @@ fn writePreferences(
     try writeJsonString(writer, preferences.model);
     try writer.writeAll(",\"effort\":");
     try writeJsonString(writer, preferences.effort.label());
-    try writer.print(",\"fast_mode\":{s}}}", .{
+    try writer.print(",\"fast_mode\":{s},\"provider\":", .{
         if (preferences.fast_mode) "true" else "false",
     });
+    try writeJsonString(writer, @tagName(preferences.provider));
+    if (preferences.provider == .custom and preferences.custom_provider_name.len > 0) {
+        try writer.writeAll(",\"custom_provider_name\":");
+        try writeJsonString(writer, preferences.custom_provider_name);
+    }
+    try writer.writeByte('}');
 }
 
 fn parsePreferences(alloc: Allocator, value: std.json.Value) !session_codec.DurableSessionPreferences {
-    const object = try exactObject(value, &.{ "model", "effort", "fast_mode" });
+    const raw_object = if (value == .object) value.object else return error.InvalidManifest;
+    const has_provider = raw_object.get("provider") != null;
+    const has_custom_name = raw_object.get("custom_provider_name") != null;
+    const object = if (!has_provider)
+        try exactObject(value, &.{ "model", "effort", "fast_mode" })
+    else if (has_custom_name)
+        try exactObject(value, &.{ "provider", "custom_provider_name", "model", "effort", "fast_mode" })
+    else
+        try exactObject(value, &.{ "provider", "model", "effort", "fast_mode" });
     const model = try dupeString(alloc, object, "model");
     errdefer alloc.free(model);
+    const custom_provider_name = blk: {
+        if (!has_custom_name) break :blk @constCast(@as([]const u8, &.{}));
+        const name = try dupeString(alloc, object, "custom_provider_name");
+        if (name.len == 0 or !has_provider) return error.InvalidManifest;
+        break :blk name;
+    };
+    errdefer if (has_custom_name) alloc.free(custom_provider_name);
     return .{
+        .provider = if (object.get("provider")) |provider_value| blk: {
+            if (provider_value != .string) return error.InvalidManifest;
+            break :blk model_provider.parse(provider_value.string) orelse return error.InvalidManifest;
+        } else .gateway,
+        .custom_provider_name = custom_provider_name,
         .model = model,
         .effort = types.ReasoningEffort.parse(try requireString(object, "effort")) orelse
             return error.InvalidManifest,
